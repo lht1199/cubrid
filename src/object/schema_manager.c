@@ -378,7 +378,13 @@ static int allocate_unique_constraint (MOP classop, SM_CLASS * class_, SM_CLASS_
 static int allocate_foreign_key (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con, DB_OBJLIST * subclasses);
 static int allocate_disk_structures_index (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con,
 					   DB_OBJLIST * subclasses, SM_TEMPLATE * template_);
-static int allocate_disk_structures (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_TEMPLATE * template_);
+static int allocate_disk_structures_load_bundle (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses,
+						 SM_TEMPLATE * template_, int concurrent);
+static int allocate_disk_structures (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_TEMPLATE * template_,
+				     int concurrent);
+static int sm_add_secondary_indexes_on_partition (MOP classop, const SM_INDEX_DEF * defs, int n_defs, int concurrent,
+						  MOP * sub_partitions);
+static int sm_check_index_exist_in_template (SM_TEMPLATE * template_, const SM_INDEX_DEF * idef);
 static int drop_foreign_key_ref (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * flat_cons,
 				 SM_CLASS_CONSTRAINT ** cons);
 static int drop_foreign_key_ref_internal (MOP classop, SM_CLASS_CONSTRAINT * flat_cons, SM_CLASS_CONSTRAINT * cons);
@@ -397,7 +403,7 @@ static int lock_subclasses_internal (SM_TEMPLATE * def, MOP op, DB_OBJLIST * new
 static int lock_subclasses (SM_TEMPLATE * def, DB_OBJLIST * newsupers, DB_OBJLIST * cursubs, DB_OBJLIST ** newsubs);
 static int flatten_subclasses (DB_OBJLIST * subclasses, MOP deleted_class);
 static void abort_subclasses (DB_OBJLIST * subclasses);
-static int update_subclasses (DB_OBJLIST * subclasses);
+static int update_subclasses (DB_OBJLIST * subclasses, int concurrent);
 static int lockhint_subclasses (SM_TEMPLATE * temp, SM_CLASS * class_);
 static int update_class (SM_TEMPLATE * template_, MOP * classmop, int auto_res, DB_AUTH auth,
 			 bool needs_hierarchy_lock);
@@ -11601,6 +11607,117 @@ allocate_disk_structures_index (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRA
 }
 
 /*
+ * allocate_disk_structures_load_bundle () - Load the new indexes of the class together, with one request
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): class object
+ *   class(in): class structure
+ *   subclasses(in):
+ *   template_(in): object template
+ *   concurrent(in): the indexes built at once (WITH CONCURRENT n)
+ *
+ * Note: The constraints without a BTID that allocate_index () would load from the heap are prepared and loaded by
+ *       btree_load_indexes (); the loop of allocate_disk_structures () then finds their BTIDs set. An inherited or
+ *       shared unique constraint gets its BTID here, as allocate_unique_constraint () would give it.
+ */
+static int
+allocate_disk_structures_load_bundle (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_TEMPLATE * template_,
+				      int concurrent)
+{
+  SM_CLASS_CONSTRAINT *con;
+  SM_CLASS_CONSTRAINT **cons = NULL;
+  BT_LOAD_INDEX_SPEC *specs = NULL;
+  int n_cons = 0, n_loads = 0, i;
+  int error = NO_ERROR;
+
+  for (con = class_->constraints; con != NULL; con = con->next)
+    {
+      n_cons++;
+    }
+  if (n_cons == 0)
+    {
+      return NO_ERROR;
+    }
+  specs = (BT_LOAD_INDEX_SPEC *) malloc ((size_t) n_cons * sizeof (BT_LOAD_INDEX_SPEC));
+  cons = (SM_CLASS_CONSTRAINT **) malloc ((size_t) n_cons * sizeof (SM_CLASS_CONSTRAINT *));
+  if (specs == NULL || cons == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) n_cons * (sizeof (BT_LOAD_INDEX_SPEC) + sizeof (SM_CLASS_CONSTRAINT *)));
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto end;
+    }
+
+  for (con = class_->constraints; con != NULL; con = con->next)
+    {
+      DB_OBJLIST *load_subclasses = NULL;
+      bool needs_index = true;
+      bool needs_load;
+
+      if (!SM_IS_CONSTRAINT_INDEX_FAMILY (con->type) || con->attributes[0] == NULL || con->shared_cons_name != NULL
+	  || !BTID_IS_NULL (&con->index_btid)
+	  || (con->index_status != SM_NORMAL_INDEX && con->index_status != SM_INVISIBLE_INDEX))
+	{
+	  continue;
+	}
+      if (SM_IS_CONSTRAINT_UNIQUE_FAMILY (con->type))
+	{
+	  error = allocate_unique_constraint_resolve (classop, class_, con, subclasses, template_, &load_subclasses,
+						      &needs_index);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  if (!needs_index)
+	    {
+	      continue;
+	    }
+	}
+      else if (con->type != SM_CONSTRAINT_INDEX && con->type != SM_CONSTRAINT_REVERSE_INDEX)
+	{
+	  /* a foreign key has its own path */
+	  continue;
+	}
+
+      error = allocate_index_prepare (classop, class_, load_subclasses, con, &specs[n_loads], &needs_load);
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
+      if (!needs_load)
+	{
+	  /* no instances: allocate_disk_structures () adds the empty index */
+	  allocate_index_free (&specs[n_loads]);
+	  continue;
+	}
+      cons[n_loads++] = con;
+    }
+
+  if (n_loads > 0)
+    {
+      error = btree_load_indexes (specs, n_loads, concurrent);
+      for (i = 0; i < n_loads; i++)
+	{
+	  cons[i]->index_btid = specs[i].btid;
+	}
+    }
+
+end:
+  for (i = 0; i < n_loads; i++)
+    {
+      allocate_index_free (&specs[i]);
+    }
+  if (specs != NULL)
+    {
+      free_and_init (specs);
+    }
+  if (cons != NULL)
+    {
+      free_and_init (cons);
+    }
+  return error;
+}
+
+/*
  * allocate_disk_structures() - Allocate the necessary disk structures for
  *    a new or modified class. For constraints, be careful to recognize
  *    a place holder for a BTID that hasn't been allocated yet but whose
@@ -11612,9 +11729,11 @@ allocate_disk_structures_index (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRA
  *   class(in): class structure
  *   template_(in): object template
  *   subclasses(in):
+ *   concurrent(in): WITH CONCURRENT n: the new indexes load together, n at once; 0: one by one
  */
 static int
-allocate_disk_structures (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_TEMPLATE * template_)
+allocate_disk_structures (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_TEMPLATE * template_,
+			  int concurrent)
 {
   SM_CLASS_CONSTRAINT *con;
   int num_indexes = 0;
@@ -11650,6 +11769,15 @@ allocate_disk_structures (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasse
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_CANT_ASSIGN_OID, 0);
 	    }
 
+	  goto structure_error;
+	}
+    }
+
+  if (concurrent > 0)
+    {
+      /* the new indexes load together, with one request */
+      if (allocate_disk_structures_load_bundle (classop, class_, subclasses, template_, concurrent) != NO_ERROR)
+	{
 	  goto structure_error;
 	}
     }
@@ -13120,6 +13248,7 @@ sm_constraint_belongs_to_class (const SM_CLASS_CONSTRAINT * const con, MOP const
  *    flattened and it is ok to install new representations for each.
  *   return: NO_ERROR on success, non-zero for ERROR
  *   subclasses(in): list of subclasses
+ *   concurrent(in): see allocate_disk_structures ()
  *
  * NOTE:
  * update constraints
@@ -13136,7 +13265,7 @@ sm_constraint_belongs_to_class (const SM_CLASS_CONSTRAINT * const con, MOP const
  */
 
 static int
-update_subclasses (DB_OBJLIST * subclasses)
+update_subclasses (DB_OBJLIST * subclasses, int concurrent)
 {
   int error = NO_ERROR;
   int num_indexes;
@@ -13164,7 +13293,7 @@ update_subclasses (DB_OBJLIST * subclasses)
 		   *   modify install_new_representation and
 		   *   remove allocated_disk_structures
 		   */
-		  num_indexes = allocate_disk_structures (sub->op, class_, NULL, NULL);
+		  num_indexes = allocate_disk_structures (sub->op, class_, NULL, NULL, concurrent);
 		  if (num_indexes < 0)
 		    {
 		      /* an error has happened */
@@ -13490,7 +13619,7 @@ update_class (SM_TEMPLATE * template_, MOP * classmop, int auto_res, DB_AUTH aut
    * finshed modifying the all the classes yet and the code which updates statistics on partitioned classes does not
    * work if partitions and the partitioned class have different schema. */
 
-  num_indexes = allocate_disk_structures (template_->op, class_, newsubs, template_);
+  num_indexes = allocate_disk_structures (template_->op, class_, newsubs, template_, template_->index_build_concurrent);
   if (num_indexes < 0)
     {
       error = num_indexes;
@@ -13503,7 +13632,7 @@ update_class (SM_TEMPLATE * template_, MOP * classmop, int auto_res, DB_AUTH aut
       goto error_return;
     }
 
-  error = update_subclasses (newsubs);
+  error = update_subclasses (newsubs, template_->index_build_concurrent);
   if (error != NO_ERROR)
     {
       goto error_return;
@@ -14006,7 +14135,7 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
     {
       goto end;
     }
-  error = update_subclasses (oldsubs);
+  error = update_subclasses (oldsubs, 0);
   if (error != NO_ERROR)
     {
       goto end;
@@ -14918,6 +15047,422 @@ end:
     {
       sm_free_filter_index_info (new_filter_index_info);
       free_and_init (new_filter_index_info);
+    }
+
+  return error;
+}
+
+/*
+ * sm_add_secondary_indexes_on_partition () - sm_add_secondary_index_on_partition () for the indexes of
+ *                                            sm_add_constraints (): every partition builds them together
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): the partitioned class
+ *   defs(in): the indexes
+ *   n_defs(in):
+ *   concurrent(in): the indexes built at once
+ *   sub_partitions(in): the partitions
+ */
+static int
+sm_add_secondary_indexes_on_partition (MOP classop, const SM_INDEX_DEF * defs, int n_defs, int concurrent,
+				       MOP * sub_partitions)
+{
+  int error = NO_ERROR, i, d;
+  bool set_savept = false;
+  SM_INDEX_DEF *partition_defs = NULL;
+  SM_FUNCTION_INFO **new_func_index_infos = NULL;
+  SM_PREDICATE_INFO **new_filter_index_infos = NULL;
+  const char *class_name, *partition_name;
+
+  error = tran_system_savepoint (UNIQUE_PARTITION_SAVEPOINT_INDEX);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+  set_savept = true;
+
+  partition_defs = (SM_INDEX_DEF *) malloc ((size_t) n_defs * sizeof (SM_INDEX_DEF));
+  new_func_index_infos = (SM_FUNCTION_INFO **) calloc ((size_t) n_defs, sizeof (SM_FUNCTION_INFO *));
+  new_filter_index_infos = (SM_PREDICATE_INFO **) calloc ((size_t) n_defs, sizeof (SM_PREDICATE_INFO *));
+  if (partition_defs == NULL || new_func_index_infos == NULL || new_filter_index_infos == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) n_defs * (sizeof (SM_INDEX_DEF) + sizeof (void *) * 2));
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto end;
+    }
+  for (d = 0; d < n_defs; d++)
+    {
+      partition_defs[d] = defs[d];
+      if (defs[d].function_index != NULL)
+	{
+	  error = sm_save_function_index_info (&new_func_index_infos[d], defs[d].function_index);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  partition_defs[d].function_index = new_func_index_infos[d];
+	}
+      if (defs[d].filter_index != NULL)
+	{
+	  error = sm_save_filter_index_info (&new_filter_index_infos[d], defs[d].filter_index);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  partition_defs[d].filter_index = new_filter_index_infos[d];
+	}
+    }
+
+  for (i = 0; error == NO_ERROR && sub_partitions[i]; i++)
+    {
+      for (d = 0; d < n_defs; d++)
+	{
+	  if (sm_exist_index (sub_partitions[i], defs[d].constraint_name, NULL) == NO_ERROR)
+	    {
+	      class_name = sm_get_ch_name (sub_partitions[i]);
+	      if (class_name == NULL)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		}
+	      else
+		{
+		  error = ER_SM_INDEX_EXISTS;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, class_name, defs[d].constraint_name);
+		}
+	      goto end;
+	    }
+
+	  if (defs[d].function_index != NULL)
+	    {
+	      class_name = sm_get_ch_name (classop);
+	      if (class_name == NULL)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  goto end;
+		}
+
+	      partition_name = sm_get_ch_name (sub_partitions[i]);
+	      if (partition_name == NULL)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  goto end;
+		}
+
+	      /* make sure the expression is compiled using the appropriate name, the partition name */
+	      error = do_recreate_func_index_constr (NULL, NULL, new_func_index_infos[d], NULL, class_name,
+						     partition_name);
+	      if (error != NO_ERROR)
+		{
+		  goto end;
+		}
+	    }
+
+	  if (defs[d].filter_index != NULL)
+	    {
+	      /* make sure the expression is compiled using the appropriate name, the partition name */
+	      if (new_filter_index_infos[d]->num_attrs > 0)
+		{
+		  class_name = sm_get_ch_name (classop);
+		  if (class_name == NULL)
+		    {
+		      ASSERT_ERROR_AND_SET (error);
+		      goto end;
+		    }
+
+		  partition_name = sm_get_ch_name (sub_partitions[i]);
+		  if (partition_name == NULL)
+		    {
+		      ASSERT_ERROR_AND_SET (error);
+		      goto end;
+		    }
+
+		  error = do_recreate_filter_index_constr (NULL, new_filter_index_infos[d], NULL, class_name,
+							   partition_name);
+		  if (error != NO_ERROR)
+		    {
+		      goto end;
+		    }
+		}
+	    }
+	}
+
+      error = sm_add_constraints (sub_partitions[i], partition_defs, n_defs, concurrent);
+    }
+
+end:
+  if (set_savept && error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_PARTITION_SAVEPOINT_INDEX);
+    }
+  for (d = 0; d < n_defs; d++)
+    {
+      if (new_func_index_infos != NULL && new_func_index_infos[d] != NULL)
+	{
+	  sm_free_function_index_info (new_func_index_infos[d]);
+	  free_and_init (new_func_index_infos[d]);
+	}
+      if (new_filter_index_infos != NULL && new_filter_index_infos[d] != NULL)
+	{
+	  sm_free_filter_index_info (new_filter_index_infos[d]);
+	  free_and_init (new_filter_index_infos[d]);
+	}
+    }
+  if (partition_defs != NULL)
+    {
+      free_and_init (partition_defs);
+    }
+  if (new_func_index_infos != NULL)
+    {
+      free_and_init (new_func_index_infos);
+    }
+  if (new_filter_index_infos != NULL)
+    {
+      free_and_init (new_filter_index_infos);
+    }
+
+  return error;
+}
+
+/*
+ * sm_check_index_exist_in_template () - Check an index against the indexes its template holds
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   template_(in): template of an existing class
+ *   idef(in): the index to add
+ *
+ * Note: smt_add_constraint () checks an index against the indexes of the class only, not against the ones the
+ *       same template added before it.
+ */
+static int
+sm_check_index_exist_in_template (SM_TEMPLATE * template_, const SM_INDEX_DEF * idef)
+{
+  SM_CLASS *class_;
+  SM_CLASS_CONSTRAINT *constraints = NULL;
+  char *shared_cons_name = NULL;
+  int error;
+
+  error = au_fetch_class (template_->op, &class_, AU_FETCH_READ, AU_INDEX);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* the template keeps only the attributes the class defines, the class has the inherited ones too */
+  error = classobj_make_class_constraints (template_->properties, class_->attributes, &constraints);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  error =
+    classobj_check_index_exist (constraints, &shared_cons_name, template_->name, idef->constraint_type,
+				idef->constraint_name, idef->att_names, idef->asc_desc, idef->filter_index,
+				idef->function_index);
+
+  classobj_free_class_constraints (constraints);
+  if (shared_cons_name != NULL)
+    {
+      free_and_init (shared_cons_name);
+    }
+
+  return error;
+}
+
+/*
+ * sm_add_constraints () - Add the indexes of one ALTER TABLE statement to the class and build them together
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): class (or instance) pointer
+ *   defs(in): the indexes: the arguments of sm_add_constraint () each, of the index family, offline
+ *   n_defs(in):
+ *   concurrent(in): the indexes built at once (WITH CONCURRENT n), 0 for one after another
+ *
+ * Note: sm_add_constraint () for every index, with one template, one flush and, given concurrent, one load request
+ *       (allocate_disk_structures_load_bundle ()). The online build and NOT NULL stay with sm_add_constraint ().
+ */
+int
+sm_add_constraints (MOP classop, const SM_INDEX_DEF * defs, int n_defs, int concurrent)
+{
+  int error = NO_ERROR;
+  SM_TEMPLATE *def = NULL;
+  MOP newmop = NULL;
+  bool needs_hierarchy_lock = false;
+  bool set_savepoint = false;
+  bool is_secondary_only = true;
+  int partition_type;
+  MOP *sub_partitions = NULL;
+  DB_AUTH auth;
+  int d;
+
+  if (defs == NULL || n_defs <= 0)
+    {
+      ERROR0 (error, ER_OBJ_INVALID_ARGUMENTS);
+      return error;
+    }
+  for (d = 0; d < n_defs; d++)
+    {
+      switch (defs[d].constraint_type)
+	{
+	case DB_CONSTRAINT_INDEX:
+	case DB_CONSTRAINT_REVERSE_INDEX:
+	  break;
+	case DB_CONSTRAINT_UNIQUE:
+	case DB_CONSTRAINT_REVERSE_UNIQUE:
+	case DB_CONSTRAINT_PRIMARY_KEY:
+	  is_secondary_only = false;
+	  needs_hierarchy_lock = true;
+	  break;
+	default:
+	  ERROR0 (error, ER_OBJ_INVALID_ARGUMENTS);
+	  return error;
+	}
+      if (defs[d].att_names == NULL
+	  || (defs[d].index_status != SM_NORMAL_INDEX && defs[d].index_status != SM_INVISIBLE_INDEX))
+	{
+	  ERROR0 (error, ER_OBJ_INVALID_ARGUMENTS);
+	  return error;
+	}
+    }
+
+  error = tran_system_savepoint (SM_ADD_CONSTRAINT_SAVEPOINT_NAME);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  set_savepoint = true;
+
+  auth = is_secondary_only ? AU_INDEX : AU_ALTER;
+
+  def = smt_edit_class_mop (classop, auth);
+  if (def == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      goto error_exit;
+    }
+
+  error = sm_partitioned_class_type (classop, &partition_type, NULL, &sub_partitions);
+  if (error != NO_ERROR)
+    {
+      smt_quit (def);
+      goto error_exit;
+    }
+
+  /* create local indexes on partitions */
+  if (partition_type == DB_PARTITIONED_CLASS)
+    {
+      for (d = 0; d < n_defs; d++)
+	{
+	  const SM_INDEX_DEF *idef = &defs[d];
+
+	  if (idef->constraint_type != DB_CONSTRAINT_INDEX && idef->constraint_type != DB_CONSTRAINT_REVERSE_INDEX)
+	    {
+	      continue;
+	    }
+	  /* prefix index is not allowed on partition */
+	  for (int i = 0; idef->attrs_prefix_length != NULL && idef->att_names[i] != NULL; i++)
+	    {
+	      if (idef->attrs_prefix_length[i] != -1)
+		{
+		  error = ER_SM_INDEX_PREFIX_LENGTH_ON_PARTITIONED_CLASS;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+
+		  if (sub_partitions != NULL)
+		    {
+		      free_and_init (sub_partitions);
+		    }
+		  smt_quit (def);
+		  goto error_exit;
+		}
+	    }
+	}
+      if (!is_secondary_only)
+	{
+	  /* the unique family goes through smt_add_constraint () below, as sm_add_constraint () does; the secondary
+	   * indexes are built on the partitions here */
+	  SM_INDEX_DEF *secondary = (SM_INDEX_DEF *) malloc ((size_t) n_defs * sizeof (SM_INDEX_DEF));
+	  int n_secondary = 0;
+
+	  if (secondary == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      (size_t) n_defs * sizeof (SM_INDEX_DEF));
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  else
+	    {
+	      for (d = 0; d < n_defs; d++)
+		{
+		  if (defs[d].constraint_type == DB_CONSTRAINT_INDEX
+		      || defs[d].constraint_type == DB_CONSTRAINT_REVERSE_INDEX)
+		    {
+		      secondary[n_secondary++] = defs[d];
+		    }
+		}
+	      if (n_secondary > 0)
+		{
+		  error = sm_add_secondary_indexes_on_partition (classop, secondary, n_secondary, concurrent,
+								 sub_partitions);
+		}
+	      free_and_init (secondary);
+	    }
+	}
+      else
+	{
+	  error = sm_add_secondary_indexes_on_partition (classop, defs, n_defs, concurrent, sub_partitions);
+	}
+      if (error != NO_ERROR)
+	{
+	  if (sub_partitions != NULL)
+	    {
+	      free_and_init (sub_partitions);
+	    }
+	  smt_quit (def);
+	  goto error_exit;
+	}
+    }
+
+  if (sub_partitions != NULL)
+    {
+      free_and_init (sub_partitions);
+    }
+
+  for (d = 0; d < n_defs; d++)
+    {
+      const SM_INDEX_DEF *idef = &defs[d];
+
+      if (d > 0)
+	{
+	  error = sm_check_index_exist_in_template (def, idef);
+	  if (error != NO_ERROR)
+	    {
+	      smt_quit (def);
+	      goto error_exit;
+	    }
+	}
+
+      error = smt_add_constraint (def, idef->constraint_type, idef->constraint_name, idef->att_names, idef->asc_desc,
+				  idef->attrs_prefix_length, idef->class_attributes, NULL, idef->filter_index,
+				  idef->function_index, idef->comment, idef->index_status);
+      if (error != NO_ERROR)
+	{
+	  smt_quit (def);
+	  goto error_exit;
+	}
+    }
+
+  /* This one frees the template inside!!! The new indexes of the class load together. */
+  def->index_build_concurrent = concurrent;
+  error = sm_update_class_with_auth (def, &newmop, auth, needs_hierarchy_lock);
+  if (error != NO_ERROR)
+    {
+      smt_quit (def);
+      goto error_exit;
+    }
+
+  return error;
+
+error_exit:
+  if (set_savepoint && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (SM_ADD_CONSTRAINT_SAVEPOINT_NAME);
     }
 
   return error;

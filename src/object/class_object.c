@@ -6182,6 +6182,7 @@ classobj_make_template (const char *name, MOP op, SM_CLASS * class_)
   template_ptr->triggers = NULL;
   template_ptr->partition_parent_atts = NULL;
   template_ptr->partition = NULL;
+  template_ptr->index_build_concurrent = 0;
 
   if (name != NULL)
     {

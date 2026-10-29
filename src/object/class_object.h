@@ -842,6 +842,7 @@ struct sm_template
 
   DB_ATTRIBUTE *partition_parent_atts;	/* partition parent class attributes (if creating partition child class) */
   SM_PARTITION *partition;
+  int index_build_concurrent;	/* WITH CONCURRENT n of sm_add_constraints (); 0: none */
 };
 
 

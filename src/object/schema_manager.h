@@ -112,6 +112,23 @@ extern int sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, c
 			      const char **att_names, const int *asc_desc, const int *attrs_prefix_length,
 			      int class_attributes, SM_PREDICATE_INFO * predicate_info, SM_FUNCTION_INFO * fi_info,
 			      const char *comment, SM_INDEX_STATUS index_status);
+
+/* One index of sm_add_constraints (): the arguments of sm_add_constraint () for an offline index */
+typedef struct sm_index_def SM_INDEX_DEF;
+struct sm_index_def
+{
+  DB_CONSTRAINT_TYPE constraint_type;
+  const char *constraint_name;
+  const char **att_names;
+  const int *asc_desc;
+  const int *attrs_prefix_length;
+  int class_attributes;
+  SM_PREDICATE_INFO *filter_index;
+  SM_FUNCTION_INFO *function_index;
+  const char *comment;
+  SM_INDEX_STATUS index_status;	/* SM_NORMAL_INDEX or SM_INVISIBLE_INDEX */
+};
+extern int sm_add_constraints (MOP classop, const SM_INDEX_DEF * defs, int n_defs, int concurrent);
 extern int sm_add_histogram (MOP classop, const char *attr_name, int bucket_count, bool with_fullscan);
 extern int sm_drop_histogram (MOP classop, const char *attr_name);
 extern int sm_drop_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,

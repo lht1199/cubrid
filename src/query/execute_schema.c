@@ -258,6 +258,25 @@ static int lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count);
 static int lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name);
 static int do_alter_clause_rename_entity (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_clause_add_index (PARSER_CONTEXT * const parser, PT_NODE * const alter);
+
+/* the allocations behind one SM_INDEX_DEF made by do_prepare_index_def () */
+typedef struct index_def_res INDEX_DEF_RES;
+struct index_def_res
+{
+  char **attnames;
+  int *asc_desc;
+  int *attrs_prefix_length;
+  char *cname;
+  SM_PREDICATE_INFO pred_index_info;
+  SM_FUNCTION_INFO *func_index_info;
+  bool free_packing_buff;
+};
+
+static int do_prepare_index_def (PARSER_CONTEXT * parser, const char *const constraint_name, const bool is_reverse,
+				 const bool is_unique, const PT_INDEX_INFO * idx_info, DB_OBJECT * const obj,
+				 SM_INDEX_DEF * def, INDEX_DEF_RES * res);
+static void do_free_index_def (INDEX_DEF_RES * res);
+
 static int do_alter_clause_drop_index (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_change_auto_increment (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 
@@ -3257,6 +3276,247 @@ get_reverse_unique_index_type (const bool is_reverse, const bool is_unique)
 }
 
 /*
+ * do_prepare_index_def () - Turn the parse tree of one index into the arguments of sm_add_constraint ()
+ *   return: Error code
+ *   parser(in): Parser context
+ *   constraint_name(in): If NULL the default constraint name is used; column_names must be non-NULL in this case.
+ *   is_reverse(in):
+ *   is_unique(in):
+ *   idx_info(in):
+ *   obj(in): Class object
+ *   def(out): the arguments
+ *   res(out): what they point into; do_free_index_def () releases it, also after an error
+ */
+static int
+do_prepare_index_def (PARSER_CONTEXT * parser, const char *const constraint_name, const bool is_reverse,
+		      const bool is_unique, const PT_INDEX_INFO * idx_info, DB_OBJECT * const obj, SM_INDEX_DEF * def,
+		      INDEX_DEF_RES * res)
+{
+  int error = NO_ERROR;
+  int nnames = 0;
+  DB_CONSTRAINT_TYPE ctype = DB_CONSTRAINT_NONE;
+  PRED_EXPR_WITH_CONTEXT *filter_predicate = NULL;
+  int is_partition = DB_NOT_PARTITIONED_CLASS;
+
+  memset (res, 0, sizeof (*res));
+  memset (def, 0, sizeof (*def));
+
+  error = sm_partitioned_class_type (obj, &is_partition, NULL, NULL);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (is_partition == DB_PARTITION_CLASS)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_ALLOWED_ACCESS_TO_PARTITION, 0);
+      return ER_NOT_ALLOWED_ACCESS_TO_PARTITION;
+    }
+
+  ctype = get_reverse_unique_index_type (is_reverse, is_unique);
+
+  assert (idx_info);
+  nnames = pt_length_of_list (idx_info->column_names);
+
+  if (nnames == 1 && idx_info->prefix_length)
+    {
+      if (idx_info->column_names->info.sort_spec.expr)
+	{
+	  char const *colname = idx_info->column_names->info.sort_spec.expr->info.name.original;
+	  if (colname && (sm_att_unique_constrained (obj, colname) || sm_att_fk_constrained (obj, colname)))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INDEX_PREFIX_LENGTH_ON_UNIQUE_FOREIGN, 0);
+	      return ER_SM_INDEX_PREFIX_LENGTH_ON_UNIQUE_FOREIGN;
+	    }
+	}
+    }
+
+  res->attnames = (char **) malloc ((nnames + 1) * sizeof (const char *));
+  if (res->attnames == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (nnames + 1) * sizeof (const char *));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  res->asc_desc = (int *) malloc ((nnames) * sizeof (int));
+  if (res->asc_desc == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nnames * sizeof (int));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  res->attrs_prefix_length = (int *) malloc ((nnames) * sizeof (int));
+  if (res->attrs_prefix_length == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nnames * sizeof (int));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  int i = 0;
+  const PT_NODE *c = idx_info->column_names;
+  while (c != NULL)
+    {
+      res->asc_desc[i] = c->info.sort_spec.asc_or_desc == PT_ASC ? 0 : 1;
+      /* column name node */
+      res->attnames[i] = (char *) c->info.sort_spec.expr->info.name.original;
+      res->attrs_prefix_length[i] = -1;
+
+      i++;
+      c = c->next;
+    }
+
+  res->attnames[i] = NULL;
+
+  if (nnames == 1 && idx_info->prefix_length)
+    {
+      res->attrs_prefix_length[0] = idx_info->prefix_length->info.value.data_value.i;
+    }
+
+  if (idx_info->function_expr)
+    {
+      pt_enter_packing_buf ();
+      res->free_packing_buff = true;
+      res->func_index_info =
+	pt_node_to_function_index (parser, idx_info->indexed_class, idx_info->function_expr, DO_INDEX_CREATE);
+      if (res->func_index_info == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SM_FUNCTION_INFO));
+	  return ER_FAILED;
+	}
+      else
+	{
+	  res->func_index_info->col_id = idx_info->func_pos;
+	  res->func_index_info->attr_index_start = nnames - idx_info->func_no_args;
+	}
+    }
+
+  res->cname = sm_produce_constraint_name (sm_get_ch_name (obj), ctype, (const char **) res->attnames, res->asc_desc,
+					   constraint_name);
+  if (res->cname == NULL)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  if (idx_info->where)
+    {
+      PARSER_VARCHAR *filter_expr = NULL;
+      unsigned int save_custom;
+
+      /* free at parser_free_parser */
+      /* make sure paren_type is 0 so parenthesis are not printed */
+      idx_info->where->info.expr.paren_type = 0;
+      save_custom = parser->custom_print;
+      parser->custom_print |= PT_CHARSET_COLLATE_FULL;
+
+      filter_expr = pt_print_bytes ((PARSER_CONTEXT *) parser, (PT_NODE *) idx_info->where);
+      parser->custom_print = save_custom;
+      if (filter_expr)
+	{
+	  res->pred_index_info.pred_string = (char *) filter_expr->bytes;
+	  if (strlen (res->pred_index_info.pred_string) > MAX_FILTER_PREDICATE_STRING_LENGTH)
+	    {
+	      PT_ERRORmf ((PARSER_CONTEXT *) parser, idx_info->where, MSGCAT_SET_ERROR,
+			  -(ER_SM_INVALID_FILTER_PREDICATE_LENGTH), MAX_FILTER_PREDICATE_STRING_LENGTH);
+	      return ER_SM_INVALID_FILTER_PREDICATE_LENGTH;
+	    }
+	}
+
+      if (!res->free_packing_buff)
+	{
+	  pt_enter_packing_buf ();
+	  res->free_packing_buff = true;
+	}
+      filter_predicate =
+	pt_to_pred_with_context ((PARSER_CONTEXT *) parser, (PT_NODE *) idx_info->where,
+				 (PT_NODE *) idx_info->indexed_class);
+      if (filter_predicate)
+	{
+	  error =
+	    xts_map_filter_pred_to_stream (filter_predicate, &(res->pred_index_info.pred_stream),
+					   &(res->pred_index_info.pred_stream_size));
+	  if (error != NO_ERROR)
+	    {
+	      PT_ERRORm ((PARSER_CONTEXT *) parser, idx_info->where, MSGCAT_SET_PARSER_RUNTIME,
+			 MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	      return error;
+	    }
+	  res->pred_index_info.att_ids = filter_predicate->attrids_pred;
+	  res->pred_index_info.num_attrs = filter_predicate->num_attrs_pred;
+	  def->filter_index = &res->pred_index_info;
+	}
+      else
+	{
+	  assert (er_errid () != NO_ERROR);
+	  return er_errid ();
+	}
+    }
+
+  assert (idx_info->index_status != SM_NO_INDEX);
+
+  if (idx_info->comment != NULL)
+    {
+      assert (idx_info->comment->node_type == PT_VALUE);
+      def->comment = (char *) PT_VALUE_GET_BYTES (idx_info->comment);
+    }
+
+  def->constraint_type = ctype;
+  def->constraint_name = res->cname;
+  def->att_names = (const char **) res->attnames;
+  def->asc_desc = res->asc_desc;
+  def->attrs_prefix_length = res->attrs_prefix_length;
+  def->class_attributes = false;
+  def->index_status = idx_info->index_status;
+  def->function_index = res->func_index_info;
+
+  return NO_ERROR;
+}
+
+/*
+ * do_free_index_def () - Release what do_prepare_index_def () allocated
+ */
+static void
+do_free_index_def (INDEX_DEF_RES * res)
+{
+  /* free function index info */
+  if (res->func_index_info)
+    {
+      sm_free_function_index_info (res->func_index_info);
+      db_ws_free (res->func_index_info);
+      res->func_index_info = NULL;
+    }
+
+  /* free 'stream' that is allocated inside of xts_map_xasl_to_stream() */
+  if (res->pred_index_info.pred_stream)
+    {
+      free_and_init (res->pred_index_info.pred_stream);
+    }
+
+  if (res->free_packing_buff)
+    {
+      /* mark the end of another level of xasl packing */
+      pt_exit_packing_buf ();
+      res->free_packing_buff = false;
+    }
+
+  if (res->attnames != NULL)
+    {
+      free_and_init (res->attnames);
+    }
+  if (res->asc_desc != NULL)
+    {
+      free_and_init (res->asc_desc);
+    }
+  if (res->attrs_prefix_length != NULL)
+    {
+      free_and_init (res->attrs_prefix_length);
+    }
+  if (res->cname != NULL)
+    {
+      free_and_init (res->cname);
+    }
+}
+
+/*
  * create_or_drop_index_helper()
  *   return: Error code
  *   parser(in): Parser context
@@ -3274,18 +3534,27 @@ create_or_drop_index_helper (PARSER_CONTEXT * parser, const char *const constrai
 			     DO_INDEX do_index)
 {
   int error = NO_ERROR;
-  int nnames = 0;
   DB_CONSTRAINT_TYPE ctype = DB_CONSTRAINT_NONE;
-  char **attnames = NULL;
-  int *asc_desc = NULL;
-  int *attrs_prefix_length = NULL;
   char *cname = NULL;
-  bool free_packing_buff = false;
-  PRED_EXPR_WITH_CONTEXT *filter_predicate = NULL;
-  SM_PREDICATE_INFO pred_index_info = { NULL, NULL, 0, NULL, 0 };
-  SM_PREDICATE_INFO *p_pred_index_info = NULL;
-  SM_FUNCTION_INFO *func_index_info = NULL;
   int is_partition = DB_NOT_PARTITIONED_CLASS;
+
+  if (do_index == DO_INDEX_CREATE)
+    {
+      SM_INDEX_DEF def;
+      INDEX_DEF_RES res;
+
+      error = do_prepare_index_def (parser, constraint_name, is_reverse, is_unique, idx_info, obj, &def, &res);
+      if (error == NO_ERROR)
+	{
+	  error = sm_add_constraint (obj, def.constraint_type, def.constraint_name, def.att_names, def.asc_desc,
+				     def.attrs_prefix_length, false, def.filter_index, def.function_index,
+				     def.comment, idx_info->index_status);
+	}
+      do_free_index_def (&res);
+      return error;
+    }
+
+  assert (do_index == DO_INDEX_DROP);
 
   error = sm_partitioned_class_type (obj, &is_partition, NULL, NULL);
   if (error != NO_ERROR)
@@ -3301,210 +3570,25 @@ create_or_drop_index_helper (PARSER_CONTEXT * parser, const char *const constrai
   ctype = get_reverse_unique_index_type (is_reverse, is_unique);
 
   char *attname_tmp = NULL;
-  if (do_index != DO_INDEX_CREATE)
-    {
-      assert (constraint_name != NULL);
-      nnames = 0;
-      attnames = &attname_tmp;
-      attnames[0] = NULL;
-    }
-  else
-    {
-      assert (idx_info);
-      nnames = pt_length_of_list (idx_info->column_names);
+  char **attnames = &attname_tmp;
 
-      if (nnames == 1 && idx_info->prefix_length)
-	{
-	  if (idx_info->column_names->info.sort_spec.expr)
-	    {
-	      char const *colname = idx_info->column_names->info.sort_spec.expr->info.name.original;
-	      if (colname && (sm_att_unique_constrained (obj, colname) || sm_att_fk_constrained (obj, colname)))
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INDEX_PREFIX_LENGTH_ON_UNIQUE_FOREIGN, 0);
-		  return ER_SM_INDEX_PREFIX_LENGTH_ON_UNIQUE_FOREIGN;
-		}
-	    }
-	}
+  assert (constraint_name != NULL);
+  attnames[0] = NULL;
 
-      attnames = (char **) malloc ((nnames + 1) * sizeof (const char *));
-      if (attnames == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (nnames + 1) * sizeof (const char *));
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-
-      asc_desc = (int *) malloc ((nnames) * sizeof (int));
-      if (asc_desc == NULL)
-	{
-	  free_and_init (attnames);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nnames * sizeof (int));
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-
-      attrs_prefix_length = (int *) malloc ((nnames) * sizeof (int));
-      if (attrs_prefix_length == NULL)
-	{
-	  free_and_init (attnames);
-	  free_and_init (asc_desc);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nnames * sizeof (int));
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-
-      int i = 0;
-      const PT_NODE *c = idx_info->column_names;
-      while (c != NULL)
-	{
-	  asc_desc[i] = c->info.sort_spec.asc_or_desc == PT_ASC ? 0 : 1;
-	  /* column name node */
-	  attnames[i] = (char *) c->info.sort_spec.expr->info.name.original;
-	  attrs_prefix_length[i] = -1;
-
-	  i++;
-	  c = c->next;
-	}
-
-      attnames[i] = NULL;
-
-      if (nnames == 1 && idx_info->prefix_length)
-	{
-	  attrs_prefix_length[0] = idx_info->prefix_length->info.value.data_value.i;
-	}
-
-      if (idx_info->function_expr)
-	{
-	  pt_enter_packing_buf ();
-	  free_packing_buff = true;
-	  func_index_info =
-	    pt_node_to_function_index (parser, idx_info->indexed_class, idx_info->function_expr, do_index);
-	  if (func_index_info == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SM_FUNCTION_INFO));
-	      error = ER_FAILED;
-	      goto end;
-	    }
-	  else
-	    {
-	      func_index_info->col_id = idx_info->func_pos;
-	      func_index_info->attr_index_start = nnames - idx_info->func_no_args;
-	    }
-	}
-    }
-
-  cname = sm_produce_constraint_name (sm_get_ch_name (obj), ctype, (const char **) attnames, asc_desc, constraint_name);
+  cname = sm_produce_constraint_name (sm_get_ch_name (obj), ctype, (const char **) attnames, NULL, constraint_name);
   if (cname == NULL)
     {
       assert (er_errid () != NO_ERROR);
       error = er_errid ();
     }
-  else if (do_index == DO_INDEX_CREATE)
-    {
-      if (idx_info->where)
-	{
-	  PARSER_VARCHAR *filter_expr = NULL;
-	  unsigned int save_custom;
-
-	  /* free at parser_free_parser */
-	  /* make sure paren_type is 0 so parenthesis are not printed */
-	  idx_info->where->info.expr.paren_type = 0;
-	  save_custom = parser->custom_print;
-	  parser->custom_print |= PT_CHARSET_COLLATE_FULL;
-
-	  filter_expr = pt_print_bytes ((PARSER_CONTEXT *) parser, (PT_NODE *) idx_info->where);
-	  parser->custom_print = save_custom;
-	  if (filter_expr)
-	    {
-	      pred_index_info.pred_string = (char *) filter_expr->bytes;
-	      if (strlen (pred_index_info.pred_string) > MAX_FILTER_PREDICATE_STRING_LENGTH)
-		{
-		  error = ER_SM_INVALID_FILTER_PREDICATE_LENGTH;
-		  PT_ERRORmf ((PARSER_CONTEXT *) parser, idx_info->where, MSGCAT_SET_ERROR,
-			      -(ER_SM_INVALID_FILTER_PREDICATE_LENGTH), MAX_FILTER_PREDICATE_STRING_LENGTH);
-		  goto end;
-		}
-	    }
-
-	  pt_enter_packing_buf ();
-	  free_packing_buff = true;
-	  filter_predicate =
-	    pt_to_pred_with_context ((PARSER_CONTEXT *) parser, (PT_NODE *) idx_info->where,
-				     (PT_NODE *) idx_info->indexed_class);
-	  if (filter_predicate)
-	    {
-	      error =
-		xts_map_filter_pred_to_stream (filter_predicate, &(pred_index_info.pred_stream),
-					       &(pred_index_info.pred_stream_size));
-	      if (error != NO_ERROR)
-		{
-		  PT_ERRORm ((PARSER_CONTEXT *) parser, idx_info->where, MSGCAT_SET_PARSER_RUNTIME,
-			     MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
-		  goto end;
-		}
-	      pred_index_info.att_ids = filter_predicate->attrids_pred;
-	      pred_index_info.num_attrs = filter_predicate->num_attrs_pred;
-	      p_pred_index_info = &pred_index_info;
-	    }
-	  else
-	    {
-	      assert (er_errid () != NO_ERROR);
-	      error = er_errid ();
-	      goto end;
-	    }
-	}
-
-      assert (idx_info->index_status != SM_NO_INDEX);
-
-      const char *comment_str = NULL;
-      if (idx_info->comment != NULL)
-	{
-	  assert (idx_info->comment->node_type == PT_VALUE);
-	  comment_str = (char *) PT_VALUE_GET_BYTES (idx_info->comment);
-	}
-
-      error = sm_add_constraint (obj, ctype, cname, (const char **) attnames, asc_desc, attrs_prefix_length, false,
-				 p_pred_index_info, func_index_info, comment_str, idx_info->index_status);
-    }
   else
     {
-      assert (do_index == DO_INDEX_DROP);
-
       bool mysql_index_name = false;
       if (prm_get_integer_value (PRM_ID_COMPAT_MODE) == COMPAT_MYSQL && ctype == DB_CONSTRAINT_INDEX)
 	{
 	  mysql_index_name = true;
 	}
       error = sm_drop_constraint (obj, ctype, cname, (const char **) attnames, false, mysql_index_name);
-    }
-
-end:
-
-  /* free function index info */
-  if (func_index_info)
-    {
-      sm_free_function_index_info (func_index_info);
-      db_ws_free (func_index_info);
-      func_index_info = NULL;
-    }
-
-  /* free 'stream' that is allocated inside of xts_map_xasl_to_stream() */
-  if (pred_index_info.pred_stream)
-    {
-      free_and_init (pred_index_info.pred_stream);
-    }
-
-  if (free_packing_buff)
-    {
-      /* mark the end of another level of xasl packing */
-      pt_exit_packing_buf ();
-    }
-
-  if (attnames != &attname_tmp)
-    {
-      free_and_init (attnames);
-    }
-  free_and_init (asc_desc);
-  if (attrs_prefix_length)
-    {
-      free_and_init (attrs_prefix_length);
     }
 
   if (cname != NULL)

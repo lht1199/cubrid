@@ -361,12 +361,18 @@ static TP_DOMAIN *construct_index_key_domain (int n_atts, SM_ATTRIBUTE ** atts, 
 					      const int *prefix_lengths, int func_col_id, TP_DOMAIN * func_domain);
 static int collect_hier_class_info (MOP classop, DB_OBJLIST * subclasses, const char *constraint_name, int reverse,
 				    int *n_classes, int n_attrs, OID * oids, int *attr_ids, HFID * hfids);
+static int allocate_index_prepare (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_CLASS_CONSTRAINT * con,
+				   BT_LOAD_INDEX_SPEC * spec, bool * needs_load);
+static void allocate_index_free (BT_LOAD_INDEX_SPEC * spec);
 static int allocate_index (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_CLASS_CONSTRAINT * con);
 static int deallocate_index (SM_CLASS_CONSTRAINT * cons, BTID * index);
 static int rem_class_from_index (OID * oid, BTID * index, HFID * heap);
 static int check_fk_validity (MOP classop, SM_CLASS * class_, SM_ATTRIBUTE ** key_attrs, const int *asc_desc,
 			      OID * pk_cls_oid, BTID * pk_btid, char *fk_name);
 static int update_foreign_key_ref (MOP ref_clsop, SM_FOREIGN_KEY_INFO * fk_info);
+static int allocate_unique_constraint_resolve (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con,
+					       DB_OBJLIST * subclasses, SM_TEMPLATE * template_,
+					       DB_OBJLIST ** load_subclasses, bool * needs_index);
 static int allocate_unique_constraint (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con,
 				       DB_OBJLIST * subclasses, SM_TEMPLATE * template_);
 static int allocate_foreign_key (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con, DB_OBJLIST * subclasses);
@@ -10669,8 +10675,22 @@ collect_hier_class_info (MOP classop, DB_OBJLIST * subclasses, const char *const
  *          con->index(out): The BTID of the returned index. 
  */
 
+/*
+ * allocate_index_prepare () - Gather what btree_load_index () needs for the constraint
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): class object
+ *   class(in): class structure
+ *   subclasses(in): subclasses
+ *   con(in): constraint info
+ *   spec(out): the arguments of the load; allocate_index_free () releases them
+ *   needs_load(out): the classes have instances: btree_load_index (); else btree_add_index ()
+ *
+ * Note: The first half of allocate_index (): the key domain, the classes and heaps to scan, and whether any of them
+ *       has instances.
+ */
 static int
-allocate_index (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_CLASS_CONSTRAINT * con)
+allocate_index_prepare (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_CLASS_CONSTRAINT * con,
+			BT_LOAD_INDEX_SPEC * spec, bool * needs_load)
 {
   int error = NO_ERROR;
   DB_TYPE type;
@@ -10680,7 +10700,7 @@ allocate_index (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_CLAS
   OID *oids = NULL;
   HFID *hfids = NULL;
   TP_DOMAIN *domain = NULL;
-  int max_classes, n_classes, has_instances;
+  int max_classes, n_classes = 0, has_instances = 0;
   DB_OBJLIST *sub;
 
   SM_ATTRIBUTE **attrs = con->attributes;
@@ -10698,6 +10718,9 @@ allocate_index (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_CLAS
   int unique_pk = 0;
   int not_null = 0;
   int reverse = 0;
+
+  memset (spec, 0, sizeof (*spec));
+  *needs_load = false;
 
   if (SM_IS_CONSTRAINT_UNIQUE_FAMILY (con->type))
     {
@@ -10856,39 +10879,50 @@ allocate_index (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_CLAS
 	}
     }
 
-  /* If there are no instances, then call btree_add_index() to create an empty index, otherwise call
-   * btree_load_index () to load all of the instances (including applicable subclasses) into a new B-tree */
+  /* If there are no instances, btree_add_index() creates an empty index, otherwise btree_load_index () loads all of
+   * the instances (including applicable subclasses) into a new B-tree */
   // TODO: optimize has_instances case
-  if (!class_->load_index_from_heap || !has_instances || index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
+  *needs_load = (class_->load_index_from_heap && has_instances && index_status != SM_ONLINE_INDEX_BUILDING_IN_PROGRESS);
+  spec->btid = *index;
+  spec->bt_name = constraint_name;
+  spec->key_type = domain;
+  spec->class_oids = oids;
+  spec->n_classes = n_classes;
+  spec->n_attrs = n_attrs;
+  spec->attr_ids = attr_ids;
+  spec->attrs_prefix_length = (int *) attrs_prefix_length;
+  spec->hfids = hfids;
+  spec->unique_pk = unique_pk;
+  spec->not_null_flag = not_null;
+  if (fk_refcls_oid != NULL)
     {
-      error = btree_add_index (index, domain, WS_OID (classop), attrs[0]->id, unique_pk);
+      spec->fk_refcls_oid = *fk_refcls_oid;
+      spec->fk_refcls_pk_btid = *fk_refcls_pk_btid;
     }
-  /* If there are instances, load all of them (including applicable subclasses) into the new B-tree */
   else
     {
-      if (function_index)
-	{
-	  error = btree_load_index (index, constraint_name, domain, oids, n_classes, n_attrs, attr_ids,
-				    (int *) attrs_prefix_length, hfids, unique_pk, not_null, fk_refcls_oid,
-				    fk_refcls_pk_btid, fk_name, SM_GET_FILTER_PRED_STREAM (filter_index),
-				    SM_GET_FILTER_PRED_STREAM_SIZE (filter_index), function_index->expr_stream,
-				    function_index->expr_stream_size, function_index->col_id,
-				    function_index->attr_index_start, index_status);
-	}
-      else
-	{
-	  error = btree_load_index (index, constraint_name, domain, oids, n_classes, n_attrs, attr_ids,
-				    (int *) attrs_prefix_length, hfids, unique_pk, not_null, fk_refcls_oid,
-				    fk_refcls_pk_btid, fk_name, SM_GET_FILTER_PRED_STREAM (filter_index),
-				    SM_GET_FILTER_PRED_STREAM_SIZE (filter_index), NULL, -1, -1, -1, index_status);
-	}
+      OID_SET_NULL (&spec->fk_refcls_oid);
+      BTID_SET_NULL (&spec->fk_refcls_pk_btid);
+    }
+  spec->fk_name = fk_name;
+  spec->pred_stream = SM_GET_FILTER_PRED_STREAM (filter_index);
+  spec->pred_stream_size = SM_GET_FILTER_PRED_STREAM_SIZE (filter_index);
+  if (function_index)
+    {
+      spec->expr_stream = function_index->expr_stream;
+      spec->expr_stream_size = function_index->expr_stream_size;
+      spec->func_col_id = function_index->col_id;
+      spec->func_attr_index_start = function_index->attr_index_start;
+    }
+  else
+    {
+      spec->expr_stream = NULL;
+      spec->expr_stream_size = -1;
+      spec->func_col_id = -1;
+      spec->func_attr_index_start = -1;
     }
 
-  free_and_init (attr_ids);
-  free_and_init (oids);
-  free_and_init (hfids);
-
-  return error;
+  return NO_ERROR;
 
 mem_error:
   ASSERT_ERROR_AND_SET (error);
@@ -10907,6 +10941,63 @@ gen_error:
       free_and_init (hfids);
     }
 
+  return error;
+}
+
+/*
+ * allocate_index_free () - Release what allocate_index_prepare () gathered
+ */
+static void
+allocate_index_free (BT_LOAD_INDEX_SPEC * spec)
+{
+  if (spec->attr_ids != NULL)
+    {
+      free_and_init (spec->attr_ids);
+    }
+  if (spec->class_oids != NULL)
+    {
+      free_and_init (spec->class_oids);
+    }
+  if (spec->hfids != NULL)
+    {
+      free_and_init (spec->hfids);
+    }
+}
+
+/*
+ * allocate_index() - Allocates an index on disk for an attribute of a class.
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): class object
+ *   class(in): class structure
+ *   subclasses(in): List of subclasses
+ *   con(in): constraint info
+ */
+static int
+allocate_index (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasses, SM_CLASS_CONSTRAINT * con)
+{
+  BT_LOAD_INDEX_SPEC spec;
+  bool needs_load;
+  int error;
+
+  error = allocate_index_prepare (classop, class_, subclasses, con, &spec, &needs_load);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (!needs_load)
+    {
+      error = btree_add_index (&con->index_btid, spec.key_type, WS_OID (classop), con->attributes[0]->id,
+			       spec.unique_pk);
+    }
+  else
+    {
+      error = btree_load_index (&con->index_btid, spec.bt_name, spec.key_type, spec.class_oids, spec.n_classes,
+				spec.n_attrs, spec.attr_ids, spec.attrs_prefix_length, spec.hfids, spec.unique_pk,
+				spec.not_null_flag, &spec.fk_refcls_oid, &spec.fk_refcls_pk_btid, spec.fk_name,
+				spec.pred_stream, spec.pred_stream_size, spec.expr_stream, spec.expr_stream_size,
+				spec.func_col_id, spec.func_attr_index_start, con->index_status);
+    }
+  allocate_index_free (&spec);
   return error;
 }
 
@@ -11204,8 +11295,9 @@ sm_rename_foreign_key_ref (MOP ref_clsop, const BTID * btid, const char *old_nam
  *   template_(in): template
  */
 static int
-allocate_unique_constraint (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con, DB_OBJLIST * subclasses,
-			    SM_TEMPLATE * template_)
+allocate_unique_constraint_resolve (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con,
+				    DB_OBJLIST * subclasses, SM_TEMPLATE * template_, DB_OBJLIST ** load_subclasses,
+				    bool * needs_index)
 {
   SM_CLASS *super_class;
   SM_CLASS_CONSTRAINT *super_con, *shared_con;
@@ -11213,6 +11305,9 @@ allocate_unique_constraint (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT 
   SM_ATTRIBUTE *attr = NULL;
   SM_ATTRIBUTE *key_attr = NULL;
   int i = 0, j = 0;
+
+  *load_subclasses = NULL;
+  *needs_index = false;
 
   /* At this point, we have to distinguish between the following cases: 1. This is a subclass and the constraint is
    * inherited -> just copy the BTID 2. This is a subclass and the constraint is duplicated -> create a new BTID and
@@ -11291,10 +11386,10 @@ allocate_unique_constraint (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT 
 	  shared_con = classobj_find_constraint_by_name (class_->constraints, con->shared_cons_name);
 	  con->index_btid = shared_con->index_btid;
 	}
-      else if (allocate_index (classop, class_, local_subclasses, con) != NO_ERROR)
+      else
 	{
-	  assert (er_errid () != NO_ERROR);
-	  return er_errid ();
+	  *load_subclasses = local_subclasses;
+	  *needs_index = true;
 	}
     }
   else
@@ -11319,6 +11414,41 @@ allocate_unique_constraint (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT 
 	}
     }
 
+  return NO_ERROR;
+}
+
+/*
+ * allocate_unique_constraint() - Allocate index for unique constraints
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): class object
+ *   class(in): class structure
+ *   con(in): constraint info
+ *   subclasses(in): sub class list
+ *   template_(in): template
+ *
+ * Note: allocate_unique_constraint_resolve () tells an inherited or shared constraint (the BTID is copied) from
+ *       one of our own, which allocate_index () builds from the heaps of the class and of the subclasses that
+ *       inherit it.
+ */
+static int
+allocate_unique_constraint (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRAINT * con, DB_OBJLIST * subclasses,
+			    SM_TEMPLATE * template_)
+{
+  DB_OBJLIST *load_subclasses = NULL;
+  bool needs_index = false;
+  int error;
+
+  error = allocate_unique_constraint_resolve (classop, class_, con, subclasses, template_, &load_subclasses,
+					      &needs_index);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (needs_index && allocate_index (classop, class_, load_subclasses, con) != NO_ERROR)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
   return NO_ERROR;
 }
 

@@ -6999,6 +6999,229 @@ btree_load_index (BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * 
 }
 
 /*
+ * btree_load_indexes - Load several indexes of one class with one request (ALTER TABLE ... ADD INDEX ..., ADD INDEX
+ *                      ... [WITH CONCURRENT n])
+ *
+ * return: error code; every specs[i].btid is NULL after a failure
+ *
+ *   specs(in/out): the indexes; specs[i].btid.vfid.volid is set by the caller
+ *   n_indexes(in):
+ *   concurrent(in): the indexes the server builds at once, 0 for one after another
+ *
+ * NOTE: The request carries the same fields as btree_load_index () for every index. The filter and function
+ *       streams of all indexes travel in one data block, each at an aligned offset the request records.
+ */
+int
+btree_load_indexes (BT_LOAD_INDEX_SPEC * specs, int n_indexes, int concurrent)
+{
+#if defined(CS_MODE)
+  int error = NO_ERROR, req_error, request_size = 0, reply_size, domain_size;
+  char *ptr;
+  char *request = NULL;
+  char *reply = NULL;
+  char *data = NULL;
+  int data_size = 0;
+  int i, j, total_attrs, bt_strlen, fk_strlen;
+
+  if (specs == NULL || n_indexes <= 0)
+    {
+      return ER_FAILED;
+    }
+
+  request_size = OR_INT_SIZE	/* concurrent */
+    + OR_INT_SIZE		/* n_indexes */
+    + OR_INT_SIZE /* data_size */ ;
+  for (i = 0; i < n_indexes; i++)
+    {
+      BT_LOAD_INDEX_SPEC *a = &specs[i];
+      int index_info_size, stream_size;
+
+      if (a->pred_stream && a->expr_stream)
+	{
+	  return ER_FAILED;
+	}
+      index_info_size = (OR_INT_SIZE	/* index info type */
+			 + (a->pred_stream ? OR_INT_SIZE : 0) + (a->expr_stream ? OR_INT_SIZE * 3 : 0));
+      domain_size = or_packed_domain_size (a->key_type, 0);
+      request_size += (OR_BTID_ALIGNED_SIZE	/* BTID */
+		       + or_packed_string_length (a->bt_name, &bt_strlen)	/* index name */
+		       + domain_size	/* key_type */
+		       + (a->n_classes * OR_OID_SIZE)	/* class_oids */
+		       + OR_INT_SIZE	/* n_classes */
+		       + OR_INT_SIZE	/* n_attrs */
+		       + (a->n_classes * a->n_attrs * OR_INT_SIZE)	/* attr_ids */
+		       + ((a->n_classes == 1) ? (a->n_attrs * OR_INT_SIZE) : 0)	/* attrs_prefix_length */
+		       + (a->n_classes * OR_HFID_SIZE)	/* hfids */
+		       + OR_INT_SIZE	/* unique_pk */
+		       + OR_INT_SIZE	/* not_null_flag */
+		       + OR_OID_SIZE	/* fk_refcls_oid */
+		       + OR_BTID_ALIGNED_SIZE	/* fk_refcls_pk_btid */
+		       + or_packed_string_length (a->fk_name, &fk_strlen)	/* fk_name */
+		       + index_info_size	/* filter predicate or function index stream size */
+		       + OR_INT_SIZE /* stream offset in the data block */ );
+      stream_size = a->pred_stream ? a->pred_stream_size : (a->expr_stream ? a->expr_stream_size : 0);
+      if (stream_size > 0)
+	{
+	  data_size = DB_ALIGN (data_size, MAX_ALIGNMENT) + stream_size;
+	}
+    }
+  reply_size = OR_INT_SIZE * 2 + n_indexes * OR_BTID_ALIGNED_SIZE;
+
+  request = (char *) malloc (request_size);
+  reply = (char *) malloc (reply_size);
+  if (data_size > 0)
+    {
+      data = (char *) malloc (data_size);
+    }
+  if (request == NULL || reply == NULL || (data_size > 0 && data == NULL))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) request_size + reply_size + data_size);
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto end;
+    }
+
+  ptr = or_pack_int (request, concurrent);
+  ptr = or_pack_int (ptr, n_indexes);
+  ptr = or_pack_int (ptr, data_size);
+  data_size = 0;
+  for (i = 0; i < n_indexes; i++)
+    {
+      BT_LOAD_INDEX_SPEC *a = &specs[i];
+      char *stream = NULL;
+      int stream_size = 0;
+
+      ptr = or_pack_btid (ptr, &a->btid);
+      ptr = or_pack_string (ptr, a->bt_name);
+      ptr = or_pack_domain (ptr, a->key_type, 0, 0);
+      ptr = or_pack_int (ptr, a->n_classes);
+      ptr = or_pack_int (ptr, a->n_attrs);
+
+      for (j = 0; j < a->n_classes; j++)
+	{
+	  ptr = or_pack_oid (ptr, &a->class_oids[j]);
+	}
+
+      total_attrs = a->n_classes * a->n_attrs;
+      for (j = 0; j < total_attrs; j++)
+	{
+	  ptr = or_pack_int (ptr, a->attr_ids[j]);
+	}
+
+      if (a->n_classes == 1)
+	{
+	  for (j = 0; j < a->n_attrs; j++)
+	    {
+	      ptr = or_pack_int (ptr, a->attrs_prefix_length ? a->attrs_prefix_length[j] : -1);
+	    }
+	}
+
+      for (j = 0; j < a->n_classes; j++)
+	{
+	  ptr = or_pack_hfid (ptr, &a->hfids[j]);
+	}
+
+      ptr = or_pack_int (ptr, a->unique_pk);
+      ptr = or_pack_int (ptr, a->not_null_flag);
+
+      ptr = or_pack_oid (ptr, &a->fk_refcls_oid);
+      ptr = or_pack_btid (ptr, &a->fk_refcls_pk_btid);
+      ptr = or_pack_string (ptr, a->fk_name);
+
+      if (a->pred_stream)
+	{
+	  ptr = or_pack_int (ptr, 0);
+	  ptr = or_pack_int (ptr, a->pred_stream_size);
+	  stream = a->pred_stream;
+	  stream_size = a->pred_stream_size;
+	}
+      else if (a->expr_stream)
+	{
+	  ptr = or_pack_int (ptr, 1);
+	  ptr = or_pack_int (ptr, a->expr_stream_size);
+	  ptr = or_pack_int (ptr, a->func_col_id);
+	  ptr = or_pack_int (ptr, a->func_attr_index_start);
+	  stream = a->expr_stream;
+	  stream_size = a->expr_stream_size;
+	}
+      else
+	{
+	  ptr = or_pack_int (ptr, -1);	/* stream=NULL, stream_size=0 */
+	}
+
+      if (stream_size > 0)
+	{
+	  data_size = DB_ALIGN (data_size, MAX_ALIGNMENT);
+	  memcpy (data + data_size, stream, stream_size);
+	  ptr = or_pack_int (ptr, data_size);
+	  data_size += stream_size;
+	}
+      else
+	{
+	  ptr = or_pack_int (ptr, -1);
+	}
+    }
+  assert (ptr - request <= request_size);
+
+  req_error = net_client_request (NET_SERVER_BTREE_LOADINDEXES, request, request_size, reply, reply_size, data,
+				  data_size, NULL, 0);
+  if (req_error == NO_ERROR)
+    {
+      int t;
+
+      ptr = or_unpack_int (reply, &error);
+      ptr = or_unpack_int (ptr, &t);	/* the class lock; SCH_M_LOCK for an offline build */
+      for (i = 0; i < n_indexes; i++)
+	{
+	  ptr = or_unpack_btid (ptr, &specs[i].btid);
+	}
+    }
+  else
+    {
+      error = req_error;
+    }
+  if (error != NO_ERROR)
+    {
+      for (i = 0; i < n_indexes; i++)
+	{
+	  BTID_SET_NULL (&specs[i].btid);
+	}
+    }
+
+end:
+  if (request != NULL)
+    {
+      free_and_init (request);
+    }
+  if (reply != NULL)
+    {
+      free_and_init (reply);
+    }
+  if (data != NULL)
+    {
+      free_and_init (data);
+    }
+
+  return error;
+#else /* CS_MODE */
+  int error;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xbtree_load_indexes (thread_p, specs, n_indexes, concurrent, false);
+  if (error != NO_ERROR)
+    {
+      assert (er_errid () != NO_ERROR);
+      error = er_errid ();
+    }
+
+  exit_server (*thread_p);
+
+  return error;
+#endif /* !CS_MODE */
+}
+
+/*
  * btree_delete_index -
  *
  * return:

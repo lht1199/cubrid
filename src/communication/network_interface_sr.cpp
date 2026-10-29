@@ -5519,6 +5519,267 @@ end:
 }
 
 /*
+ * sbtree_load_indexes - Load several indexes of one class with one request (NET_SERVER_BTREE_LOADINDEXES)
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in):
+ *   reqlen(in):
+ *
+ * NOTE: The request packs the fields of sbtree_load_index () for every index, after the concurrent count, the index
+ *       count and the size of the data block that holds every filter and function stream.
+ */
+void
+sbtree_load_indexes (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  BT_LOAD_INDEX_SPEC *specs = NULL;
+  int *stream_offsets = NULL;
+  char *data = NULL;
+  int data_size = 0, data_received = 0;
+  int concurrent = 0, n_indexes = 0;
+  int i, error = NO_ERROR;
+  char *ptr;
+  char *reply = NULL;
+  int reply_size;
+  int csserror;
+  BTID null_btid = BTID_INITIALIZER;
+
+  if (!net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 3))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  ptr = or_unpack_int (request, &concurrent);
+  ptr = or_unpack_int (ptr, &n_indexes);
+  ptr = or_unpack_int (ptr, &data_size);
+  if (n_indexes <= 0 || n_indexes > reqlen || data_size < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  /* the client waits for a reply of this size, so an error after this point is replied in it */
+  reply_size = OR_INT_SIZE * 2 + n_indexes * OR_BTID_ALIGNED_SIZE;
+  reply = (char *) db_private_alloc (thread_p, (size_t) reply_size);
+  if (reply == NULL)
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  specs = (BT_LOAD_INDEX_SPEC *) db_private_alloc (thread_p, (size_t) n_indexes * sizeof (BT_LOAD_INDEX_SPEC));
+  stream_offsets = (int *) db_private_alloc (thread_p, (size_t) n_indexes * sizeof (int));
+  if (specs == NULL || stream_offsets == NULL)
+    {
+      goto request_error;
+    }
+  memset (specs, 0, (size_t) n_indexes * sizeof (BT_LOAD_INDEX_SPEC));
+
+  for (i = 0; i < n_indexes; i++)
+    {
+      BT_LOAD_INDEX_SPEC *spec = &specs[i];
+      int index_info_type;
+
+      spec->func_col_id = -1;
+      spec->func_attr_index_start = -1;
+
+      /* the request of each index is bounded as sbtree_load_index () bounds its request */
+      if (!net_check_request_remaining (request, reqlen, ptr, OR_BTID_ALIGNED_SIZE + OR_INT_SIZE))
+	{
+	  goto request_error;
+	}
+
+      ptr = or_unpack_btid (ptr, &spec->btid);
+      ptr = or_unpack_string_nocopy (ptr, (char **) &spec->bt_name);
+      ptr = or_unpack_domain (ptr, &spec->key_type, 0);
+
+      if (!net_check_request_remaining (request, reqlen, ptr, OR_INT_SIZE * 2))
+	{
+	  goto request_error;
+	}
+
+      ptr = or_unpack_int (ptr, &spec->n_classes);
+      ptr = or_unpack_int (ptr, &spec->n_attrs);
+
+      if (spec->n_classes < 1 || spec->n_attrs < 1)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, 1,
+		  (spec->n_classes < 1) ? spec->n_classes : spec->n_attrs);
+	  goto request_error;
+	}
+      if (!net_check_request_count (request, reqlen, ptr, spec->n_classes, INT_MAX, OR_OID_SIZE + OR_HFID_SIZE, 1)
+	  || !net_check_request_count (request, reqlen, ptr, spec->n_attrs, INT_MAX, OR_INT_SIZE, 1)
+	  || !net_check_request_remaining (request, reqlen, ptr,
+					   (INT64) spec->n_classes * (OR_OID_SIZE + OR_HFID_SIZE
+					       + (INT64) spec->n_attrs * OR_INT_SIZE)
+					   + (INT64) ((spec->n_classes == 1) ? spec->n_attrs : 0) * OR_INT_SIZE
+					   + OR_INT_SIZE * 2 + OR_OID_SIZE + OR_BTID_ALIGNED_SIZE + OR_INT_SIZE))
+	{
+	  goto request_error;
+	}
+
+      ptr = or_unpack_oid_array (ptr, spec->n_classes, &spec->class_oids);
+      if (ptr == NULL)
+	{
+	  goto request_error;
+	}
+
+      ptr = or_unpack_int_array (ptr, (spec->n_classes * spec->n_attrs), &spec->attr_ids);
+      if (ptr == NULL)
+	{
+	  goto request_error;
+	}
+
+      if (spec->n_classes == 1)
+	{
+	  ptr = or_unpack_int_array (ptr, spec->n_attrs, &spec->attrs_prefix_length);
+	  if (ptr == NULL)
+	    {
+	      goto request_error;
+	    }
+	}
+
+      ptr = or_unpack_hfid_array (ptr, spec->n_classes, &spec->hfids);
+      if (ptr == NULL)
+	{
+	  goto request_error;
+	}
+
+      ptr = or_unpack_int (ptr, &spec->unique_pk);
+      ptr = or_unpack_int (ptr, &spec->not_null_flag);
+
+      ptr = or_unpack_oid (ptr, &spec->fk_refcls_oid);
+      ptr = or_unpack_btid (ptr, &spec->fk_refcls_pk_btid);
+      ptr = or_unpack_string_nocopy (ptr, (char **) &spec->fk_name);
+
+      /* index_info_type, its fields (1 for a filter predicate, 3 for a function index) and the stream offset */
+      if (!net_check_request_remaining (request, reqlen, ptr, OR_INT_SIZE))
+	{
+	  goto request_error;
+	}
+      ptr = or_unpack_int (ptr, &index_info_type);
+      if (!net_check_request_remaining (request, reqlen, ptr,
+					OR_INT_SIZE * ((index_info_type == 0) ? 1 : (index_info_type == 1) ? 3 : 0)
+					+ OR_INT_SIZE))
+	{
+	  goto request_error;
+	}
+      switch (index_info_type)
+	{
+	case 0:
+	  ptr = or_unpack_int (ptr, &spec->pred_stream_size);
+	  break;
+	case 1:
+	  ptr = or_unpack_int (ptr, &spec->expr_stream_size);
+	  ptr = or_unpack_int (ptr, &spec->func_col_id);
+	  ptr = or_unpack_int (ptr, &spec->func_attr_index_start);
+	  break;
+	default:
+	  break;
+	}
+      ptr = or_unpack_int (ptr, &stream_offsets[i]);
+    }
+
+  if (data_size > 0)
+    {
+      csserror = css_receive_data_from_client (thread_p->conn_entry, rid, &data, &data_received);
+      if (csserror || data == NULL || data_received < data_size)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+	  css_send_abort_to_client (thread_p->conn_entry, rid);
+	  goto end;
+	}
+      for (i = 0; i < n_indexes; i++)
+	{
+	  BT_LOAD_INDEX_SPEC *spec = &specs[i];
+	  int size = spec->pred_stream_size > 0 ? spec->pred_stream_size : spec->expr_stream_size;
+
+	  if (size <= 0)
+	    {
+	      continue;
+	    }
+	  if (stream_offsets[i] < 0 || stream_offsets[i] > data_size - size)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
+	      css_send_abort_to_client (thread_p->conn_entry, rid);
+	      goto end;
+	    }
+	  if (spec->pred_stream_size > 0)
+	    {
+	      spec->pred_stream = data + stream_offsets[i];
+	    }
+	  else
+	    {
+	      spec->expr_stream = data + stream_offsets[i];
+	    }
+	}
+    }
+
+  /* an offline build of a statement never takes the no-logging path; that is loaddb's and goes through
+   * sbtree_load_index () */
+  error = xbtree_load_indexes (thread_p, specs, n_indexes, concurrent, false);
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+  goto reply;
+
+request_error:
+  /* the request could not be read */
+  ASSERT_ERROR_AND_SET (error);
+  (void) return_error_to_client (thread_p, rid);
+
+reply:
+  ptr = or_pack_int (reply, error);
+  ptr = or_pack_int (ptr, SCH_M_LOCK);
+  for (i = 0; i < n_indexes; i++)
+    {
+      ptr = or_pack_btid (ptr, error == NO_ERROR ? &specs[i].btid : &null_btid);
+    }
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, reply_size);
+
+end:
+  if (specs != NULL)
+    {
+      for (i = 0; i < n_indexes; i++)
+	{
+	  if (specs[i].class_oids != NULL)
+	    {
+	      db_private_free_and_init (thread_p, specs[i].class_oids);
+	    }
+	  if (specs[i].attr_ids != NULL)
+	    {
+	      db_private_free_and_init (thread_p, specs[i].attr_ids);
+	    }
+	  if (specs[i].attrs_prefix_length != NULL)
+	    {
+	      db_private_free_and_init (thread_p, specs[i].attrs_prefix_length);
+	    }
+	  if (specs[i].hfids != NULL)
+	    {
+	      db_private_free_and_init (thread_p, specs[i].hfids);
+	    }
+	}
+      db_private_free_and_init (thread_p, specs);
+    }
+  if (stream_offsets != NULL)
+    {
+      db_private_free_and_init (thread_p, stream_offsets);
+    }
+  if (reply != NULL)
+    {
+      db_private_free_and_init (thread_p, reply);
+    }
+  if (data != NULL)
+    {
+      thread_p->release_packet (data);
+    }
+}
+
+/*
  * sbtree_delete_index -
  *
  * return:

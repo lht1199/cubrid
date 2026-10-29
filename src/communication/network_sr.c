@@ -418,6 +418,10 @@ net_server_init (void)
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sbtree_load_index;
 
+  req_p = &net_Requests[NET_SERVER_BTREE_LOADINDEXES];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = sbtree_load_indexes;
+
   req_p = &net_Requests[NET_SERVER_BTREE_FIND_UNIQUE];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sbtree_find_unique;

@@ -1122,6 +1122,8 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <c2> opt_create_synonym
 %type <c2> class_name_with_server_name
 %type <number> opt_index_with_clause
+%type <number> opt_index_with_clause_alter_index
+%type <number> concurrent_build
 %type <number> index_with_item_list
 
 /*}}}*/
@@ -1565,6 +1567,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> COMMITTED
 %token <cptr> COMPACT
 %token <cptr> COMPILE
+%token <cptr> CONCURRENT
 %token <cptr> COST
 %token <cptr> CRITICAL
 %token <cptr> CUME_DIST
@@ -3669,8 +3672,28 @@ alter_stmt
 			PT_NODE *node = NULL;
 			int entity_type = ($4 == PT_EMPTY ? PT_MISC_DUMMY : $4);
 
+			int concurrent_build = 0;
+
 			for (node = $6; node != NULL; node = node->next)
 			  {
+			    if (node->info.alter.code == PT_ADD_ATTR_MTHD)
+			      {
+				PT_NODE *def = node->info.alter.alter_clause.attr_mthd.attr_def_list;
+
+				/* WITH CONCURRENT n holds for the whole statement: only the last definition takes it */
+				for (; def != NULL; def = def->next)
+				  {
+				    if (def->node_type == PT_CREATE_INDEX && def->info.index.concurrent_build > 0)
+				      {
+					if (node->next != NULL || def->next != NULL)
+					  {
+					    PT_ERRORm (this_parser, def, MSGCAT_SET_PARSER_SYNTAX,
+						       MSGCAT_SYNTAX_CONCURRENT_NOT_AT_END);
+					  }
+					concurrent_build = def->info.index.concurrent_build;
+				      }
+				  }
+			      }
 			    node->info.alter.entity_type = entity_type;
 			    node->info.alter.entity_name = parser_copy_tree (this_parser, $5);
 			    pt_gather_constraints (this_parser, node);
@@ -3709,6 +3732,18 @@ alter_stmt
 					    break;
 					  }
 				      }
+				  }
+			      }
+			  }
+			if (concurrent_build > 0)
+			  {
+			    for (node = $6; node != NULL; node = node->next)
+			      {
+				PT_NODE *p = node->info.alter.create_index;
+
+				for (; p != NULL; p = p->next)
+				  {
+				    p->info.index.concurrent_build = concurrent_build;
 				  }
 			      }
 			  }
@@ -10083,7 +10118,7 @@ attr_index_def
 	  identifier                /* 2 */
 	  index_column_name_list    /* 3 */
 	  opt_where_clause          /* 4 */
-          opt_index_with_clause_no_online  /* 5 */
+          opt_index_with_clause_alter_index  /* 5 */
 	  opt_invisible             /* 6 */
           opt_comment_spec          /* 7 */
 		{{
@@ -10141,6 +10176,7 @@ attr_index_def
 
 			node->info.index.column_names = col;
 			node->info.index.index_status = SM_NORMAL_INDEX;
+			node->info.index.concurrent_build = $5;
 			if ($6)
 			  {
 			       node->info.index.index_status = SM_INVISIBLE_INDEX;
@@ -20143,6 +20179,39 @@ opt_index_with_clause_no_online
           { }
         ;
 
+/* ALTER ... ADD INDEX: CONCURRENT n, the indexes of the whole statement built at once (alter_stmt takes it on the
+ * last definition only), or DEDUPLICATE (ignored). One item only: a ',' after it would be ambiguous with the next
+ * clause of the statement. */
+opt_index_with_clause_alter_index
+        : /* empty */
+          {
+            $$ = 0; }
+        | WITH concurrent_build
+          {
+            $$ = $2; }
+        | WITH deduplicate_key_mod_level
+          {
+            $$ = 0; }
+        ;
+
+concurrent_build
+	: CONCURRENT opt_equalsign unsigned_integer
+	   {{
+               /* the indexes of the statement bound it; each index takes the workers of its own parallel degree */
+               const int MIN_COUNT = 1;
+               const int MAX_COUNT = 1000;
+               int index_count =
+                 ($3->type_enum == PT_TYPE_INTEGER) ? (int) $3->info.value.data_value.i : MAX_COUNT + 1;
+               if (index_count < MIN_COUNT || index_count > MAX_COUNT)
+                  {
+                    pt_cat_error (this_parser, NULL, MSGCAT_SET_PARSER_SYNTAX,
+                                  MSGCAT_SYNTAX_INVALID_CONCURRENT_ARGUMENT, MIN_COUNT, MAX_COUNT);
+                    index_count = 0;
+                  }
+		$$ = index_count;
+	   }}
+	;
+
 opt_index_with_clause
         : /* empty */
           {
@@ -20871,6 +20940,7 @@ identifier
 	| COMMITTED              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COMPACT                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COMPILE                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| CONCURRENT             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COST                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CRITICAL               {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CUME_DIST              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}

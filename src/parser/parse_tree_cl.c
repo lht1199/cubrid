@@ -4836,6 +4836,12 @@ pt_gather_constraints (PARSER_CONTEXT * parser, PT_NODE * node)
 	      break;
 
 	    case PT_CREATE_INDEX:
+	      if (next->info.index.concurrent_build > 0
+		  && (node->node_type != PT_ALTER || node->info.alter.code != PT_ADD_ATTR_MTHD))
+		{
+		  /* WITH CONCURRENT n belongs to ALTER ... ADD INDEX only */
+		  PT_ERRORm (parser, next, MSGCAT_SET_PARSER_SYNTAX, MSGCAT_SYNTAX_CONCURRENT_NOT_ALLOWED);
+		}
 	      tmp = next;
 	      *attr_list_p = next = tmp->next;
 	      tmp->next = NULL;

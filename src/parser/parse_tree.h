@@ -2166,6 +2166,7 @@ struct pt_index_info
   bool unique;			/* UNIQUE specified? */
   SM_INDEX_STATUS index_status;	/* Index status : NORMAL / ONLINE / INVISIBLE */
   int ib_threads;
+  int concurrent_build;		/* WITH CONCURRENT n of ALTER ... ADD INDEX, 0 if not given */
   int fill_factor;		/* ALTER INDEX ... COMPACT [WITH FILL_FACTOR = n]: target overflow page fill ratio (%) */
 };
 

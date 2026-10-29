@@ -258,6 +258,8 @@ static int lob_process_dir_add_attr (SM_CLASS * class_, int old_att_count);
 static int lob_process_dir_drop_attr (SM_CLASS * class_, const char *attr_name);
 static int do_alter_clause_rename_entity (PARSER_CONTEXT * const parser, PT_NODE * const alter);
 static int do_alter_clause_add_index (PARSER_CONTEXT * const parser, PT_NODE * const alter);
+static int do_alter_clauses_add_indexes (PARSER_CONTEXT * const parser, PT_NODE * const first_alter,
+					 PT_NODE * const last_alter, int n_indexes, int concurrent);
 
 /* the allocations behind one SM_INDEX_DEF made by do_prepare_index_def () */
 typedef struct index_def_res INDEX_DEF_RES;
@@ -1713,6 +1715,102 @@ do_alter_clause_add_index (PARSER_CONTEXT * const parser, PT_NODE * const alter)
 
 
 /*
+ * do_alter_clauses_add_indexes() - Executes a run of ALTER TABLE ADD INDEX clauses as one build
+ *   return: Error code
+ *   parser(in): Parser context
+ *   first_alter(in): the first PT_ADD_INDEX_CLAUSE clause of the run
+ *   last_alter(in): the last one; the clauses in between are PT_ADD_INDEX_CLAUSE too
+ *   n_indexes(in): the indexes of the run
+ *   concurrent(in): the indexes built at once (WITH CONCURRENT n)
+ *
+ * Note: The indexes go to sm_add_constraints () together: one template, one flush and one load request, so that
+ *       the server builds up to concurrent of them at once.
+ */
+static int
+do_alter_clauses_add_indexes (PARSER_CONTEXT * const parser, PT_NODE * const first_alter,
+			      PT_NODE * const last_alter, int n_indexes, int concurrent)
+{
+  int error = NO_ERROR;
+  SM_INDEX_DEF *defs = NULL;
+  INDEX_DEF_RES *ress = NULL;
+  PT_NODE *alter, *create_index, *cls;
+  DB_OBJECT *obj = NULL;
+  int n = 0, i;
+
+  CHECK_MODIFICATION_ERROR ();
+
+  defs = (SM_INDEX_DEF *) malloc ((size_t) n_indexes * sizeof (SM_INDEX_DEF));
+  ress = (INDEX_DEF_RES *) calloc ((size_t) n_indexes, sizeof (INDEX_DEF_RES));
+  if (defs == NULL || ress == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) n_indexes * (sizeof (SM_INDEX_DEF) + sizeof (INDEX_DEF_RES)));
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto end;
+    }
+
+  for (alter = first_alter;; alter = alter->next)
+    {
+      assert (alter != NULL && alter->info.alter.code == PT_ADD_INDEX_CLAUSE);
+      for (create_index = alter->info.alter.create_index; create_index != NULL; create_index = create_index->next)
+	{
+	  const char *index_name;
+
+	  assert (create_index->info.index.indexed_class);
+	  cls = create_index->info.index.indexed_class->info.spec.entity_name;
+	  if (obj == NULL)
+	    {
+	      obj = db_find_class (cls->info.name.original);
+	      if (obj == NULL)
+		{
+		  assert (er_errid () != NO_ERROR);
+		  error = er_errid ();
+		  goto end;
+		}
+	    }
+	  if (n >= n_indexes)
+	    {
+	      assert (false);
+	      error = ER_FAILED;
+	      goto end;
+	    }
+	  index_name = create_index->info.index.index_name ? create_index->info.index.index_name->info.name.original
+	    : NULL;
+	  error = do_prepare_index_def (parser, index_name, create_index->info.index.reverse,
+					create_index->info.index.unique, &create_index->info.index, obj, &defs[n],
+					&ress[n]);
+	  n++;
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	}
+      if (alter == last_alter)
+	{
+	  break;
+	}
+    }
+
+  error = sm_add_constraints (obj, defs, n, concurrent);
+
+end:
+  if (ress != NULL)
+    {
+      /* in the reverse order of the preparation: the packing buffer levels nest */
+      for (i = n - 1; i >= 0; i--)
+	{
+	  do_free_index_def (&ress[i]);
+	}
+      free_and_init (ress);
+    }
+  if (defs != NULL)
+    {
+      free_and_init (defs);
+    }
+  return error;
+}
+
+/*
  * do_alter_clause_drop_index() - Executes an ALTER TABLE DROP INDEX clause
  *   return: Error code
  *   parser(in): Parser context
@@ -2015,7 +2113,60 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  error_code = do_alter_clause_rename_entity (parser, crt_clause);
 	  break;
 	case PT_ADD_INDEX_CLAUSE:
-	  error_code = do_alter_clause_add_index (parser, crt_clause);
+	  {
+	    /* WITH CONCURRENT n: the offline ADD INDEX clauses that follow one another build their indexes together
+	     * through sm_add_constraints () */
+	    PT_NODE *last_clause = crt_clause, *clause, *create_index;
+	    int n_indexes = 0, concurrent = 0;
+	    bool offline = true;
+
+	    for (clause = crt_clause; clause != NULL && clause->info.alter.code == PT_ADD_INDEX_CLAUSE;
+		 clause = clause->next)
+	      {
+		for (create_index = clause->info.alter.create_index; create_index != NULL;
+		     create_index = create_index->next)
+		  {
+		    n_indexes++;
+		    concurrent = MAX (concurrent, create_index->info.index.concurrent_build);
+		    if (create_index->info.index.index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
+		      {
+			offline = false;
+		      }
+		  }
+		last_clause = clause;
+	      }
+	    if (!offline || concurrent <= 0)
+	      {
+		error_code = do_alter_clause_add_index (parser, crt_clause);
+		break;
+	      }
+	    /* the clauses of the run after the current one have not been checked yet */
+	    for (clause = crt_clause->next; crt_clause != last_clause && clause != NULL && error_code == NO_ERROR;
+		 clause = clause->next)
+	      {
+		PT_NODE *const clause_next = clause->next;
+		PT_NODE *clause_result;
+
+		clause->next = NULL;
+		clause_result = pt_compile (parser, clause);
+		clause->next = clause_next;
+		if (!clause_result || pt_has_error (parser))
+		  {
+		    pt_report_to_ersys_with_statement (parser, PT_SEMANTIC, clause);
+		    error_code = er_errid ();
+		  }
+		if (clause == last_clause)
+		  {
+		    break;
+		  }
+	      }
+	    if (error_code == NO_ERROR)
+	      {
+		error_code = do_alter_clauses_add_indexes (parser, crt_clause, last_clause, n_indexes, concurrent);
+	      }
+	    /* the loop continues after the run */
+	    crt_clause = last_clause;
+	  }
 	  break;
 	case PT_DROP_INDEX_CLAUSE:
 	  error_code = do_alter_clause_drop_index (parser, crt_clause);

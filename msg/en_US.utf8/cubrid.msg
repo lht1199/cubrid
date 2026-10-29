@@ -1730,6 +1730,9 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 137 Maximum length of a server user is %1$d bytes.
 139 Precision cannot be specified for argument types and return types ​​of stored procedures and functions.
 140 FILL_FACTOR argument must be between %1$d and %2$d.
+141 CONCURRENT argument must be between %1$d and %2$d.
+142 WITH CONCURRENT must come at the end of the statement.
+143 CONCURRENT is allowed only for ALTER ... ADD INDEX.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.

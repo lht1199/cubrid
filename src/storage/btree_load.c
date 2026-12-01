@@ -1888,6 +1888,57 @@ error:
 }
 
 /*
+ * xbtree_load_indexes () - create & load the b+tree indexes of one statement
+ *   return: error code
+ *   specs(in/out): the indexes. The caller sets spec->btid.vfid.volid and spec->btid is the result
+ *   n_specs(in):
+ *   concurrent(in): the indexes built at once (ALTER ... ADD INDEX ... WITH CONCURRENT n), 0 when not given
+ *   eligible_no_redo(in): the no-logging index build (loaddb --no-logging-index) is allowed
+ *
+ * Note: The indexes are built one after another by xbtree_load_index (). The concurrent count is not used yet.
+ *       Every spec->btid is NULL after a failure.
+ */
+int
+xbtree_load_indexes (THREAD_ENTRY * thread_p, BT_LOAD_INDEX_SPEC * specs, int n_specs, int concurrent,
+		     bool eligible_no_redo)
+{
+  BT_LOAD_INDEX_SPEC *spec;
+  int error = NO_ERROR;
+  int i;
+
+  if (specs == NULL || n_specs <= 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
+      return ER_BTREE_LOAD_FAILED;
+    }
+
+  for (i = 0; i < n_specs; i++)
+    {
+      spec = &specs[i];
+      if (xbtree_load_index (thread_p, &spec->btid, spec->bt_name, spec->key_type, spec->class_oids, spec->n_classes,
+			     spec->n_attrs, spec->attr_ids, spec->attrs_prefix_length, spec->hfids, spec->unique_pk,
+			     spec->not_null_flag, &spec->fk_refcls_oid, &spec->fk_refcls_pk_btid, spec->fk_name,
+			     spec->pred_stream, spec->pred_stream_size, spec->expr_stream, spec->expr_stream_size,
+			     spec->func_col_id, spec->func_attr_index_start, eligible_no_redo) == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  break;
+	}
+    }
+
+  if (error != NO_ERROR)
+    {
+      /* the indexes built before the failure are left to the rollback of the statement */
+      for (i = 0; i < n_specs; i++)
+	{
+	  BTID_SET_NULL (&specs[i].btid);
+	}
+    }
+
+  return error;
+}
+
+/*
  * btree_save_last_leafrec () - save the last leaf record
  *   return: NO_ERROR
  *   load_args(in): Collection of info. for btree load operation

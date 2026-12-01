@@ -399,6 +399,33 @@ typedef enum
   EH_ERROR_OCCURRED
 } EH_SEARCH;
 
+/* The arguments of the b+tree bulk load of one index (xbtree_load_index ()) */
+struct tp_domain;
+typedef struct bt_load_index_spec BT_LOAD_INDEX_SPEC;
+struct bt_load_index_spec
+{
+  BTID btid;			/* in: its vfid.volid, out: the index */
+  const char *bt_name;
+  struct tp_domain *key_type;
+  OID *class_oids;
+  int n_classes;
+  int n_attrs;
+  int *attr_ids;
+  int *attrs_prefix_length;
+  HFID *hfids;
+  int unique_pk;
+  int not_null_flag;
+  OID fk_refcls_oid;		/* NULL OID: not a foreign key */
+  BTID fk_refcls_pk_btid;
+  const char *fk_name;
+  char *pred_stream;
+  int pred_stream_size;
+  char *expr_stream;
+  int expr_stream_size;
+  int func_col_id;
+  int func_attr_index_start;
+};
+
 /* BTREE_SEARCH - Result for b-tree key or OID search. */
 typedef enum
 {

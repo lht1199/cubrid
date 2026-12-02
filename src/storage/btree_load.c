@@ -2124,14 +2124,24 @@ bt_load_ctx_fail (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx)
  *   concurrent(in): the indexes built at once (ALTER ... ADD INDEX ... WITH CONCURRENT n), 0 when not given
  *   eligible_no_redo(in): the no-logging index build (loaddb --no-logging-index) is allowed
  *
- * Note: The indexes are built one after another by xbtree_load_index (). The concurrent count is not used yet.
- *       Every spec->btid is NULL after a failure.
+ * Note: Up to concurrent sorts are in flight. This thread completes the index whose scan finishes first while the
+ *       scan workers of the others keep running, then starts the next index. Each index takes the parallel degree
+ *       and the sort buffer of a CREATE INDEX. Without a concurrent count, and in standalone mode, the indexes are
+ *       built one after another. Every spec->btid is NULL after a failure.
  */
 int
 xbtree_load_indexes (THREAD_ENTRY * thread_p, BT_LOAD_INDEX_SPEC * specs, int n_specs, int concurrent,
 		     bool eligible_no_redo)
 {
-  BT_LOAD_INDEX_SPEC *spec;
+  BT_LOAD_CTX *ctxs = NULL;
+  BT_LOAD_CTX *ctx;
+  pthread_mutex_t *mtx = NULL;
+  pthread_cond_t *cond = NULL;
+#if defined (SERVER_MODE)
+  pthread_mutex_t shared_mtx;
+  pthread_cond_t shared_cond;
+#endif
+  int n_open, started = 0, finished = 0;
   int error = NO_ERROR;
   int i;
 
@@ -2141,28 +2151,183 @@ xbtree_load_indexes (THREAD_ENTRY * thread_p, BT_LOAD_INDEX_SPEC * specs, int n_
       return ER_BTREE_LOAD_FAILED;
     }
 
-  for (i = 0; i < n_specs; i++)
+  ctxs = (BT_LOAD_CTX *) calloc ((size_t) n_specs, sizeof (BT_LOAD_CTX));
+  if (ctxs == NULL)
     {
-      spec = &specs[i];
-      if (xbtree_load_index (thread_p, &spec->btid, spec->bt_name, spec->key_type, spec->class_oids, spec->n_classes,
-			     spec->n_attrs, spec->attr_ids, spec->attrs_prefix_length, spec->hfids, spec->unique_pk,
-			     spec->not_null_flag, &spec->fk_refcls_oid, &spec->fk_refcls_pk_btid, spec->fk_name,
-			     spec->pred_stream, spec->pred_stream_size, spec->expr_stream, spec->expr_stream_size,
-			     spec->func_col_id, spec->func_attr_index_start, eligible_no_redo) == NULL)
-	{
-	  ASSERT_ERROR_AND_SET (error);
-	  break;
-	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) n_specs * sizeof (BT_LOAD_CTX));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
+#if defined (SERVER_MODE)
+  n_open = (concurrent > 0) ? MIN (concurrent, n_specs) : 1;
+#else
+  /* no parallel sort: every sort completes as it starts */
+  n_open = 1;
+#endif
+
+  thread_p->push_resource_tracks ();
+
+#if defined (SERVER_MODE)
+  if (n_open > 1)
+    {
+      /* the sorts in flight share the condition their scan workers signal, so that this thread can wait for any */
+      if (pthread_mutex_init (&shared_mtx, NULL) != 0)
+	{
+	  error = ER_CSS_PTHREAD_MUTEX_INIT;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	  goto end;
+	}
+      if (pthread_cond_init (&shared_cond, NULL) != 0)
+	{
+	  error = ER_CSS_PTHREAD_COND_INIT;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	  pthread_mutex_destroy (&shared_mtx);
+	  goto end;
+	}
+      mtx = &shared_mtx;
+      cond = &shared_cond;
+    }
+#endif /* SERVER_MODE */
+
+  while (finished < n_specs)
+    {
+      /* keep up to n_open sorts in flight */
+      while (started < n_specs && started - finished < n_open)
+	{
+	  bool is_parallel, deferred;
+
+	  ctx = &ctxs[started];
+	  if (!ctx->is_opened)
+	    {
+	      error = bt_load_ctx_open (thread_p, ctx, &specs[started], eligible_no_redo);
+	      if (error != NO_ERROR)
+		{
+		  goto end;
+		}
+	    }
+
+	  /* while another sort is in flight, an index that cannot reserve the workers of its degree waits until that
+	   * sort returns its workers */
+	  error = bt_load_ctx_sort_start (thread_p, ctx, started > finished, mtx, cond, &is_parallel, &deferred);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  if (deferred)
+	    {
+	      break;
+	    }
+	  started++;
+
+	  if (!is_parallel)
+	    {
+	      /* a serial sort completed holding the build sysop of its index: complete the index now, so that the
+	       * transaction has the sysop of one index at most */
+	      error = bt_load_ctx_sort_end (thread_p, ctx);
+	      if (error == NO_ERROR)
+		{
+		  error = bt_load_ctx_finish (thread_p, ctx);
+		}
+	      finished++;
+	      if (error != NO_ERROR)
+		{
+		  goto end;
+		}
+	    }
+	}
+      if (finished == n_specs)
+	{
+	  break;
+	}
+
+#if defined (SERVER_MODE)
+      /* the sort in flight whose scan completes first */
+      ctx = NULL;
+      if (started - finished == 1)
+	{
+	  /* the only one: bt_load_ctx_sort_end () waits for its scan */
+	  for (i = 0; i < started && ctx == NULL; i++)
+	    {
+	      if (ctxs[i].session != NULL)
+		{
+		  ctx = &ctxs[i];
+		}
+	    }
+	}
+      else
+	{
+	  assert (mtx != NULL);
+	  pthread_mutex_lock (mtx);
+	  while (ctx == NULL)
+	    {
+	      for (i = 0; i < started && ctx == NULL; i++)
+		{
+		  if (ctxs[i].session != NULL && btsort_session_is_scanned (ctxs[i].session))
+		    {
+		      ctx = &ctxs[i];
+		    }
+		}
+	      if (ctx == NULL)
+		{
+		  pthread_cond_wait (cond, mtx);
+		}
+	    }
+	  pthread_mutex_unlock (mtx);
+	}
+      assert (ctx != NULL);
+
+      /* one index at a time: the others keep scanning meanwhile */
+      error = bt_load_ctx_sort_end (thread_p, ctx);
+      if (error == NO_ERROR)
+	{
+	  error = bt_load_ctx_finish (thread_p, ctx);
+	}
+      finished++;
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
+#else /* SERVER_MODE */
+      assert (false);
+      error = ER_FAILED;
+      goto end;
+#endif /* !SERVER_MODE */
+    }
+
+end:
   if (error != NO_ERROR)
     {
+      /* the index holding the build sysop first: its sysop is the last one the transaction opened */
+      for (i = 0; i < n_specs; i++)
+	{
+	  if (ctxs[i].is_opened && ctxs[i].is_sysop_started)
+	    {
+	      bt_load_ctx_fail (thread_p, &ctxs[i]);
+	    }
+	}
+      /* the sorts in flight wait for their scan workers */
+      for (i = 0; i < n_specs; i++)
+	{
+	  bt_load_ctx_fail (thread_p, &ctxs[i]);
+	}
+      ASSERT_ERROR_AND_SET (error);
+
       /* the indexes built before the failure are left to the rollback of the statement */
       for (i = 0; i < n_specs; i++)
 	{
 	  BTID_SET_NULL (&specs[i].btid);
 	}
     }
+
+  if (mtx != NULL)
+    {
+      pthread_mutex_destroy (mtx);
+      pthread_cond_destroy (cond);
+    }
+
+  thread_p->pop_resource_tracks ();
+
+  free_and_init (ctxs);
 
   return error;
 }

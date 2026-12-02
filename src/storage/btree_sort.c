@@ -115,6 +115,11 @@ static_assert (BTSORT_MAX_PARALLEL <= BTSORT_PX_LEADER_FANIN, "the workers may l
 #define BTSORT_PX_MIN_WORKER_BUFFERS	128
 #define BTSORT_IS_PARALLEL(t)	((t)->px_parallel_num > 1)
 
+#if defined(SERVER_MODE)
+/* an er_message refers to the logging flag of its context: the error kept for the main thread never logs */
+static const bool btsort_px_error_logging = false;
+#endif
+
 // *INDENT-OFF*
 #define BTSORT_EXECUTE_PARALLEL(num, px_sort_param, function)  \
     do {                          \
@@ -276,15 +281,32 @@ struct btsort_param
   BTSORT_PARAM *ori_sort_param;
   int px_parallel_num;
     parallel_query::worker_manager * px_worker_manager;
-    cuberr::context * main_error_context;
-  bool px_error_published;	/* first-error-wins guard: set (under px_mtx) by the first failing worker that
-				 * publishes its error context into main_error_context; later failures keep quiet
-				 * so the root cause is not overwritten (lives on the main BTSORT_PARAM only) */
+    cuberr::er_message * px_first_error;	/* the error of the first failing scan worker, which the main thread takes
+						 * after the wait. The main thread may be busy with another index meanwhile,
+						 * so a worker never writes into its context (main BTSORT_PARAM only) */
+  bool px_error_published;	/* first-error-wins guard: set (under px_mtx) by the first failing scan worker that
+				 * keeps its error in px_first_error. Later failures keep quiet so the root cause is not
+				 * overwritten (lives on the main BTSORT_PARAM only) */
   BTSORT_PX_MERGE_INPUT *px_merge_inputs;	/* index-leaf shard put: key-range slice of each worker run */
   int px_merge_n_inputs;
 #if defined(SERVER_MODE)
   pthread_mutex_t *px_mtx;	/* px_status mutex */
   pthread_cond_t *complete_cond;	/* complete condition */
+#endif
+};
+
+/* The sort of one index in stages (btsort_session_*): btree_sort () runs them in a row */
+struct btsort_session
+{
+  BTSORT_PARAM sort_param;	/* the main thread's parameters */
+  BTSORT_CMP_ARG cmp_arg;	/* what sort_param.cmp_fn compares with */
+  BTSORT_PARAM *px_sort_param;	/* one per scan worker, NULL for a serial sort */
+  bool scan_in_flight;		/* scan workers pushed and not waited for yet */
+  bool px_runs_handed_over;	/* btsort_end_parallelism () owns (and retires) the worker runs */
+#if defined(SERVER_MODE)
+  pthread_mutex_t own_mtx;	/* px_status mutex, unless the caller gives one */
+  pthread_cond_t own_cond;	/* complete condition, unless the caller gives one */
+  bool own_sync;		/* own_mtx and own_cond are initialized */
 #endif
 };
 
@@ -406,7 +428,8 @@ static int btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param,
 /************************************************************************/
 
 static int btsort_compute_parallel_degree (bool no_logging_build, int n_data_pages, int n_sects);
-static int btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param);
+static int btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, bool wait_for_workers,
+				     bool * deferred);
 static int btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param);
 static int btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, BTSORT_PARAM * sort_param,
 				   int parallel_num);
@@ -1028,45 +1051,69 @@ btsort_retrieve_longrec (THREAD_ENTRY * thread_p, RECDES * address, RECDES * mem
  * Note: The former sort_listfile() of external_sort.c shared with the query processor.  Only the SORT_INDEX_LEAF shape
  *       survives here: duplicates are always kept (SORT_DUP), there is no top-N limit, and the buffer is
  *       sized from the sort buffer parameter (the loader never passes an input page estimate).
+ *       The stages of btsort_session_* in a row.
  */
 int
 btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_args, BTSORT_PUT_FUNC * put_fn,
 	    void *put_arg, bool includes_tde_class)
 {
-  int error = NO_ERROR;
-  BTSORT_PARAM ori_sort_param;
-  BTSORT_PARAM *sort_param = &ori_sort_param;
-  BTSORT_CMP_ARG cmp_arg;
-  int min_buffers;
+  BTSORT_SESSION *session = NULL;
+  bool is_parallel, deferred;
+  int error;
 
-  /* for parallel sort */
-  BTSORT_PARAM *px_sort_param = NULL;
-  bool px_runs_handed_over = false;
-#if defined(SERVER_MODE)
-  pthread_mutex_t px_mtx;	/* px_status mutex */
-  pthread_cond_t complete_cond;	/* complete condition */
-#endif
-
-#if defined(SERVER_MODE)
-  if (pthread_mutex_init (&px_mtx, NULL) != 0)
+  error = btsort_session_open (thread_p, get_fn, sort_args, put_fn, put_arg, includes_tde_class, NULL, NULL, &session);
+  if (error != NO_ERROR)
     {
-      error = ER_CSS_PTHREAD_MUTEX_INIT;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
       return error;
     }
-  if (pthread_cond_init (&complete_cond, NULL) != 0)
-    {
-      error = ER_CSS_PTHREAD_COND_INIT;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-      pthread_mutex_destroy (&px_mtx);
-      return error;
-    }
-  sort_param->px_mtx = &px_mtx;
-  sort_param->complete_cond = &complete_cond;
-#endif /* SERVER_MODE */
 
-  sort_param->cmp_fn = btsort_pick_compare (sort_args, &cmp_arg);
-  sort_param->cmp_arg = &cmp_arg;
+  error = btsort_session_scan (thread_p, session, false, &is_parallel, &deferred);
+  if (error == NO_ERROR)
+    {
+      error = btsort_session_finish (thread_p, session);
+    }
+
+  btsort_session_close (thread_p, session);
+
+  return error;
+}
+
+/*
+ * btsort_session_open () - Set up the sort of one index
+ *   return: NO_ERROR or error code
+ *   get_fn(in): input function (btree_sort_get_next)
+ *   sort_args(in): the key domain and the scan state of this index build
+ *   put_fn(in): output function (btree_construct_leafs)
+ *   put_arg(in): LOAD_ARGS *
+ *   includes_tde_class(in): whether any scanned class is TDE-encrypted (temp files follow)
+ *   mtx(in): the mutex the status of the workers is kept under, NULL for one of the session's own
+ *   cond(in): the condition the workers signal when done, NULL for one of the session's own
+ *   session_out(out): the session, which btsort_session_close () frees
+ */
+int
+btsort_session_open (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_args,
+		     BTSORT_PUT_FUNC * put_fn, void *put_arg, bool includes_tde_class, pthread_mutex_t * mtx,
+		     pthread_cond_t * cond, BTSORT_SESSION ** session_out)
+{
+  BTSORT_SESSION *session;
+  BTSORT_PARAM *sort_param;
+
+  assert ((mtx == NULL) == (cond == NULL));
+
+  *session_out = NULL;
+  session = (BTSORT_SESSION *) malloc (sizeof (BTSORT_SESSION));
+  if (session == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (BTSORT_SESSION));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  sort_param = &session->sort_param;
+  session->px_sort_param = NULL;
+  session->scan_in_flight = false;
+  session->px_runs_handed_over = false;
+
+  sort_param->cmp_fn = btsort_pick_compare (sort_args, &session->cmp_arg);
+  sort_param->cmp_arg = &session->cmp_arg;
 
   sort_param->sorter = btsort_run_pick_sorter (sort_args);
 
@@ -1080,6 +1127,8 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
   sort_param->data_sects = 0;
 
   sort_param->px_parallel_num = 1;
+  sort_param->px_worker_manager = NULL;
+  sort_param->px_first_error = NULL;
 
   /* initialize memory allocable fields */
   sort_param->temp = NULL;
@@ -1092,14 +1141,83 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
    * records are encountered. */
   VFID_SET_NULL (&sort_param->multipage_file);
 
+  sort_param->tde_encrypted = includes_tde_class;
+  sort_param->px_error_published = false;
+  sort_param->px_merge_inputs = NULL;
+  sort_param->px_merge_n_inputs = 0;
+
+  tde_er_log ("btree_sort(): tde_encrypted = %d\n", sort_param->tde_encrypted);
+
+#if defined(SERVER_MODE)
+  session->own_sync = false;
+  if (mtx == NULL)
+    {
+      if (pthread_mutex_init (&session->own_mtx, NULL) != 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_MUTEX_INIT, 0);
+	  free_and_init (session);
+	  return ER_CSS_PTHREAD_MUTEX_INIT;
+	}
+      if (pthread_cond_init (&session->own_cond, NULL) != 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_COND_INIT, 0);
+	  pthread_mutex_destroy (&session->own_mtx);
+	  free_and_init (session);
+	  return ER_CSS_PTHREAD_COND_INIT;
+	}
+      session->own_sync = true;
+      mtx = &session->own_mtx;
+      cond = &session->own_cond;
+    }
+  sort_param->px_mtx = mtx;
+  sort_param->complete_cond = cond;
+
+  sort_param->px_first_error = (cuberr::er_message *) malloc (sizeof (cuberr::er_message));
+  if (sort_param->px_first_error == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cuberr::er_message));
+      btsort_session_close (thread_p, session);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  placement_new (sort_param->px_first_error, btsort_px_error_logging);
+#endif /* SERVER_MODE */
+
+  *session_out = session;
+  return NO_ERROR;
+}
+
+/*
+ * btsort_session_scan () - Sort the records into runs: a serial sort completes here, a parallel one leaves its scan
+ *                          workers running
+ *   return: NO_ERROR or error code
+ *   session(in/out):
+ *   wait_for_workers(in): defer the scan when fewer workers than its parallel degree are free now
+ *   is_parallel(out): the scan workers are running, btsort_session_finish () merges and puts their runs
+ *   deferred(out): nothing was done for want of workers, the caller asks again later
+ */
+int
+btsort_session_scan (THREAD_ENTRY * thread_p, BTSORT_SESSION * session, bool wait_for_workers, bool * is_parallel,
+		     bool * deferred)
+{
+  int error = NO_ERROR;
+  BTSORT_PARAM *sort_param = &session->sort_param;
+  int min_buffers;
+
+  *is_parallel = false;
+  *deferred = false;
+
   /* index_build_buffer_size is entered in bytes and kept in IO pages (PRM_SIZE_UNIT | PRM_DIFFER_UNIT); the loader
    * gives no size estimate of its input. A run sort needs four pages at least: one page goes to the output buffer
    * and the slots grow down from it. The workers of a parallel build sort in slices of this buffer, of
    * BTSORT_PX_MIN_WORKER_BUFFERS pages at least, while the leader waits for them. */
 #if defined(SERVER_MODE)
   /* once, as it reserves the workers */
-  sort_param->px_parallel_num = btsort_check_parallelism (thread_p, sort_param);
+  sort_param->px_parallel_num = btsort_check_parallelism (thread_p, sort_param, wait_for_workers, deferred);
   assert (sort_param->px_parallel_num >= 1);
+  if (*deferred)
+    {
+      return NO_ERROR;
+    }
 #endif
   min_buffers = (sort_param->px_parallel_num > 1) ? sort_param->px_parallel_num * BTSORT_PX_MIN_WORKER_BUFFERS : 4;
   sort_param->tot_buffers = MAX (min_buffers, prm_get_integer_value (PRM_ID_INDEX_BUILD_BUFFER_SIZE));
@@ -1115,7 +1233,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) (sort_param->tot_buffers * DB_PAGESIZE));
-	  goto cleanup;
+	  return error;
 	}
     }
 
@@ -1123,7 +1241,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
   error = btsort_get_num_data_sectors (thread_p, sort_param, &sort_param->data_sects);
   if (error != NO_ERROR)
     {
-      goto cleanup;
+      return error;
     }
 
   sort_param->half_files = btsort_get_num_half_tmpfiles (sort_param->tot_buffers, sort_param->data_sects);
@@ -1133,7 +1251,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
   error = btsort_alloc_temp_slots (sort_param);
   if (error != NO_ERROR)
     {
-      goto cleanup;
+      return error;
     }
 
   /* Size estimate of an input temp file: its share of one sort buffer, so that the input files together reserve
@@ -1142,13 +1260,6 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
    * sector at a time as they are flushed. */
   sort_param->tmp_file_pgs =
     MIN (CEIL_PTVDIV (sort_param->tot_buffers, sort_param->half_files), DISK_SECTOR_NPAGES - 1);
-
-  sort_param->tde_encrypted = includes_tde_class;
-  sort_param->px_error_published = false;
-  sort_param->px_merge_inputs = NULL;
-  sort_param->px_merge_n_inputs = 0;
-
-  tde_er_log ("btree_sort(): tde_encrypted = %d\n", sort_param->tde_encrypted);
 
 #if defined(SERVER_MODE)
   if (sort_param->px_parallel_num == 1)
@@ -1165,8 +1276,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
       memset (&sort_args_p->attr_info, 0, sizeof (HEAP_CACHE_ATTRINFO));
       if (bt_load_heap_scancache_start_for_attrinfo (thread_p, sort_args_p, NULL, NULL, true) != NO_ERROR)
 	{
-	  error = ER_FAILED;
-	  goto cleanup;
+	  return ER_FAILED;
 	}
       log_sysop_start (thread_p);
       if (btree_create_file (thread_p, &sort_args_p->class_ids[0], sort_args_p->attr_ids[0],
@@ -1175,8 +1285,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
 	  ASSERT_ERROR ();
 	  log_sysop_abort (thread_p);
 	  bt_load_heap_scancache_end_for_attrinfo (thread_p, sort_args_p, NULL, NULL);
-	  error = ER_FAILED;
-	  goto cleanup;
+	  return ER_FAILED;
 	}
       vacuum_log_add_dropped_file (thread_p, &sort_args_p->btid->sys_btid->vfid, NULL,
 				   VACUUM_LOG_ADD_DROPPED_FILE_UNDO);
@@ -1188,79 +1297,151 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
 	{
 	  log_sysop_abort (thread_p);
 	}
+      return error;
     }
-  else
+
+  session->px_sort_param = (BTSORT_PARAM *) malloc (sizeof (BTSORT_PARAM) * sort_param->px_parallel_num);
+  if (session->px_sort_param == NULL)
     {
-      px_sort_param = (BTSORT_PARAM *) malloc (sizeof (BTSORT_PARAM) * sort_param->px_parallel_num);
-      if (px_sort_param == NULL)
-	{
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (BTSORT_PARAM));
-	  goto cleanup;
-	}
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (BTSORT_PARAM));
+      return error;
+    }
 
-      /* parallel process */
-      error = btsort_start_parallelism (thread_p, px_sort_param, sort_param);
-      if (error != NO_ERROR)
-	{
-	  goto cleanup;
-	}
+  /* parallel process */
+  error = btsort_start_parallelism (thread_p, session->px_sort_param, sort_param);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
-      /* execute parallel sort */
-      BTSORT_EXECUTE_PARALLEL (sort_param->px_parallel_num, px_sort_param, btsort_listfile_execute);
+  /* execute parallel sort */
+  session->scan_in_flight = true;
+  BTSORT_EXECUTE_PARALLEL (sort_param->px_parallel_num, session->px_sort_param, btsort_listfile_execute);
+  *is_parallel = true;
+
+  return NO_ERROR;
+#else
+  /* single process for stand alone mode */
+  return btsort_listfile_internal (thread_p, sort_param);
+#endif
+}
+
+/*
+ * btsort_session_is_scanned () - Whether the scan of the session is complete: its scan workers are all done, or the
+ *                                sort is serial. The caller holds the mutex of the session.
+ */
+bool
+btsort_session_is_scanned (const BTSORT_SESSION * session)
+{
+#if defined(SERVER_MODE)
+  if (session->scan_in_flight)
+    {
+      for (int i = 0; i < session->sort_param.px_parallel_num; i++)
+	{
+	  if (session->px_sort_param[i].px_status == BTSORT_PX_PROGRESS)
+	    {
+	      return false;
+	    }
+	}
+    }
+#endif
+  return true;
+}
+
+/*
+ * btsort_session_finish () - Complete the sort: wait for the scan workers, then merge their runs and put the result
+ *   return: NO_ERROR or error code
+ *   session(in/out):
+ *
+ * Note: A serial sort completed in btsort_session_scan ().
+ */
+int
+btsort_session_finish (THREAD_ENTRY * thread_p, BTSORT_SESSION * session)
+{
+  int error = NO_ERROR;
+  BTSORT_PARAM *sort_param = &session->sort_param;
+
+#if defined(SERVER_MODE)
+  if (session->scan_in_flight)
+    {
+      BTSORT_PARAM *px_sort_param = session->px_sort_param;
 
       /* wait for threads */
       BTSORT_WAIT_PARALLEL (sort_param->px_parallel_num, sort_param, px_sort_param);
+      session->scan_in_flight = false;
       if (error != NO_ERROR)
 	{
-	  goto cleanup;
+	  /* the workers are done: the error of the first failing one becomes this thread's */
+	  if (sort_param->px_first_error->err_id != NO_ERROR)
+	    {
+	      cuberr::context::get_thread_local_error ().swap (*sort_param->px_first_error);
+	    }
+	  return error;
 	}
 
       /* the main thread's merge / shard build own (and retire) the worker runs from here on */
-      px_runs_handed_over = true;
+      session->px_runs_handed_over = true;
       error = btsort_end_parallelism (thread_p, px_sort_param, sort_param);
-      if (error != NO_ERROR)
-	{
-	  goto cleanup;
-	}
     }
-
-#else
-  /* single process for stand alone mode */
-  error = btsort_listfile_internal (thread_p, sort_param);
-#endif
+#endif /* SERVER_MODE */
 
   if (error == NO_ERROR)
     {
-      btsort_log_build_summary (sort_param, px_sort_param);
+      btsort_log_build_summary (sort_param, session->px_sort_param);
     }
 
-cleanup:
+  return error;
+}
+
+/*
+ * btsort_session_close () - Free the session: its temp files, buffers and workers
+ *   session(in): NULL is allowed
+ *
+ * Note: The scan workers still running are waited for first, so that the session can be dropped after another
+ *       failure.
+ */
+void
+btsort_session_close (THREAD_ENTRY * thread_p, BTSORT_SESSION * session)
+{
+  BTSORT_PARAM *sort_param;
+
+  if (session == NULL)
+    {
+      return;
+    }
+  sort_param = &session->sort_param;
+
 #if defined(SERVER_MODE)
-  pthread_mutex_destroy (&px_mtx);
-  pthread_cond_destroy (&complete_cond);
-#endif
+  if (session->scan_in_flight)
+    {
+      int error = NO_ERROR;
+
+      /* the error of the workers is dropped: the caller fails for its own */
+      BTSORT_WAIT_PARALLEL (sort_param->px_parallel_num, sort_param, session->px_sort_param);
+      session->scan_in_flight = false;
+      (void) error;
+    }
 
   /* free sort_param */
-#if defined(SERVER_MODE)
   if (sort_param->px_parallel_num > 1)
     {
-      if (!px_runs_handed_over)
+      if (!session->px_runs_handed_over)
 	{
-	  btsort_retire_px_temp_files (thread_p, px_sort_param, sort_param->px_parallel_num);
+	  btsort_retire_px_temp_files (thread_p, session->px_sort_param, sort_param->px_parallel_num);
 	}
 
-      if (px_sort_param != NULL)
+      if (session->px_sort_param != NULL)
 	{
 	  for (int i = 0; i < sort_param->px_parallel_num; i++)
 	    {
-	      btsort_return_used_resources (thread_p, &px_sort_param[i], BTSORT_PX_THREAD_IN_PARALLEL);
+	      btsort_return_used_resources (thread_p, &session->px_sort_param[i], BTSORT_PX_THREAD_IN_PARALLEL);
 	    }
 	}
 
       btsort_return_used_resources (thread_p, sort_param, BTSORT_PX_MAIN_IN_PARALLEL);
       sort_param->px_worker_manager->release_workers ();
-      free_and_init (px_sort_param);
+      free_and_init (session->px_sort_param);
     }
   else
 #endif
@@ -1268,7 +1449,20 @@ cleanup:
       btsort_return_used_resources (thread_p, sort_param, BTSORT_PX_SINGLE);
     }
 
-  return error;
+#if defined(SERVER_MODE)
+  if (sort_param->px_first_error != NULL)
+    {
+      sort_param->px_first_error->~er_message ();
+      free_and_init (sort_param->px_first_error);
+    }
+  if (session->own_sync)
+    {
+      pthread_mutex_destroy (&session->own_mtx);
+      pthread_cond_destroy (&session->own_cond);
+    }
+#endif
+
+  free_and_init (session);
 }
 
 /*
@@ -1963,19 +2157,22 @@ btsort_compute_parallel_degree (bool no_logging_build, int n_data_pages, int n_s
  * btsort_check_parallelism () - Decide the parallel degree of the index build sort
  *   return: parallel_num (1 = single process)
  *   sort_param(in):
+ *   wait_for_workers(in): reserve the workers of the degree all or none
+ *   deferred(out): wait_for_workers, and fewer workers than the degree are free now. None is reserved
  *
  * Note: See btsort_compute_parallel_degree for the degree policy. The degree is then limited by
  *       the sort buffer, a slice of BTSORT_PX_MIN_WORKER_BUFFERS pages a worker, by the number of data sectors
  *       and by the parallel workers actually reserved.
  */
 static int
-btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
+btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, bool wait_for_workers, bool * deferred)
 {
   int parallel_num = 1;
   SORT_ARGS *sort_args_p = (SORT_ARGS *) sort_param->get_arg;
   int n_data_pages = 0, n_sects = 0, error_code = NO_ERROR;
   bool no_logging_build = bt_load_is_no_logging ((const LOAD_ARGS *) sort_param->put_arg);
 
+  *deferred = false;
   if (sort_args_p->n_classes != 1)
     {
       /* not partition, partition has own indexes, this means like this :
@@ -2012,6 +2209,19 @@ btsort_check_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
 
   /* check worker */
   sort_param->px_worker_manager = parallel_query::worker_manager::try_reserve_workers (parallel_num);
+  if (wait_for_workers
+      && (sort_param->px_worker_manager == NULL
+	  || sort_param->px_worker_manager->get_reserved_workers () < parallel_num))
+    {
+      /* fewer workers are free than the degree: give back the ones reserved, the caller asks again later */
+      if (sort_param->px_worker_manager != NULL)
+	{
+	  sort_param->px_worker_manager->release_workers ();
+	  sort_param->px_worker_manager = NULL;
+	}
+      *deferred = true;
+      return 1;
+    }
   if (sort_param->px_worker_manager == NULL)
     {
       return 1;
@@ -2172,7 +2382,6 @@ btsort_copy_sort_param (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param, B
       px_sort_param[i].px_orig_thread_p =
 	thread_p->m_px_orig_thread_entry ? thread_p->m_px_orig_thread_entry : thread_p;
       px_sort_param[i].ori_sort_param = sort_param;
-      px_sort_param[i].main_error_context = &cuberr::context::get_thread_local_context ();
     }
 
 clear:
@@ -2288,15 +2497,12 @@ cleanup:
   sort_param->px_status = px_status;
   if (px_status == BTSORT_PX_ERR_FAILED)
     {
-      /* first-error-wins: only the first failing worker publishes its error context into the main
-       * thread's context; a later failure must not overwrite the root cause. */
-      if (sort_param->ori_sort_param == NULL || !sort_param->ori_sort_param->px_error_published)
+      /* first-error-wins: only the first failing worker keeps its error, a later failure must not overwrite the root
+       * cause. The main thread takes it after the wait (btsort_session_finish ()). */
+      if (sort_param->ori_sort_param != NULL && !sort_param->ori_sort_param->px_error_published)
 	{
-	  if (sort_param->ori_sort_param != NULL)
-	    {
-	      sort_param->ori_sort_param->px_error_published = true;
-	    }
-	  sort_param->main_error_context->get_current_error_level ().swap (cuberr::context::get_thread_local_error ());
+	  sort_param->ori_sort_param->px_error_published = true;
+	  sort_param->ori_sort_param->px_first_error->swap (cuberr::context::get_thread_local_error ());
 	}
     }
   thread_ref.m_px_orig_thread_entry = NULL;

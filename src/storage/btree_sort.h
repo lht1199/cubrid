@@ -75,6 +75,23 @@ extern int btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_A
 		       BTSORT_PUT_FUNC * put_fn, void *put_arg, bool includes_tde_class);
 
 /*
+ * btree_sort () in stages, for a thread that builds several indexes at once (xbtree_load_indexes ()):
+ * open, scan, and finish once btsort_session_is_scanned () holds, then close. A serial sort completes in the scan,
+ * a parallel one leaves its scan workers running. The sessions of one thread share the mutex and the condition
+ * their workers signal, so that the thread can wait for whichever scan completes first.
+ */
+typedef struct btsort_session BTSORT_SESSION;
+
+extern int btsort_session_open (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_args,
+				BTSORT_PUT_FUNC * put_fn, void *put_arg, bool includes_tde_class,
+				pthread_mutex_t * mtx, pthread_cond_t * cond, BTSORT_SESSION ** session_out);
+extern int btsort_session_scan (THREAD_ENTRY * thread_p, BTSORT_SESSION * session, bool wait_for_workers,
+				bool * is_parallel, bool * deferred);
+extern bool btsort_session_is_scanned (const BTSORT_SESSION * session);
+extern int btsort_session_finish (THREAD_ENTRY * thread_p, BTSORT_SESSION * session);
+extern void btsort_session_close (THREAD_ENTRY * thread_p, BTSORT_SESSION * session);
+
+/*
  * In-memory run sorters (btree_sort_<name>.cpp)
  *
  * btsort_inphase_sort () starts a run with init () once, fills it with reserve ()/accept (), orders it

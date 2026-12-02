@@ -344,6 +344,30 @@ class index_builder_loader_task: public cubthread::entry_task
 
 // *INDENT-ON*
 
+/* The build of one index in stages (bt_load_ctx_*): xbtree_load_index () runs them in a row, and
+ * xbtree_load_indexes () keeps the sorts of several indexes in flight */
+typedef struct bt_load_ctx BT_LOAD_CTX;
+struct bt_load_ctx
+{
+  BT_LOAD_INDEX_SPEC *spec;	/* the arguments of the build, spec->btid is the result */
+  SORT_ARGS sort_args;
+  LOAD_ARGS load_args;
+  BTID_INT btid_int;		/* sort_args and load_args point to it, so the context never moves */
+#if defined (SERVER_MODE)
+  FILTER_INDEX_INFO filter_index_info;
+#endif				/* SERVER_MODE */
+  FUNCTION_INDEX_INFO func_index_info;
+  XASL_UNPACK_INFO *func_unpack_info;
+  BTID btid_global_stats;	/* the unique statistics dropped on a failure */
+  LOG_TDES *tdes;
+  BTSORT_SESSION *session;	/* the sort, from bt_load_ctx_sort_start () to bt_load_ctx_sort_end () */
+  bool is_opened;		/* opened and neither finished nor failed */
+  bool has_fk;
+  bool is_sysop_started;	/* the build sysop to attach, or to abort on a failure */
+  bool built_nonempty_tree;
+  bool is_no_logging_build_registered;	/* holds a logpb_no_logging_index_build_begin () slot */
+};
+
 
 static int btree_save_last_leafrec (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args);
 static PAGE_PTR btree_connect_page (THREAD_ENTRY * thread_p, DB_VALUE * key, int max_key_len, VPID * pageid,
@@ -383,8 +407,15 @@ static int bt_load_write_record (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args,
 				 OID * oid, BTREE_MVCC_INFO * mvcc_info, RECDES * rec);
 static int btree_get_value_from_leaf_slot (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR leaf_ptr,
 					   int slot_id, DB_VALUE * key, bool * clear_key);
-static int btree_index_sort (THREAD_ENTRY * thread_p, SORT_ARGS * sort_args, BTSORT_PUT_FUNC * out_func,
-			     void *out_args);
+static int btree_index_sort_open (THREAD_ENTRY * thread_p, SORT_ARGS * sort_args, LOAD_ARGS * load_args,
+				  pthread_mutex_t * mtx, pthread_cond_t * cond, BTSORT_SESSION ** session_out);
+static int bt_load_ctx_open (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx, BT_LOAD_INDEX_SPEC * spec,
+			     bool eligible_no_redo);
+static int bt_load_ctx_sort_start (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx, bool wait_for_workers,
+				   pthread_mutex_t * mtx, pthread_cond_t * cond, bool * is_parallel, bool * deferred);
+static int bt_load_ctx_sort_end (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx);
+static int bt_load_ctx_finish (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx);
+static void bt_load_ctx_fail (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx);
 static BTSORT_STATUS btree_sort_get_next (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg);
 static int list_add (BTREE_NODE ** list, VPID * pageid);
 static void list_remove_first (BTREE_NODE ** list);
@@ -1307,6 +1338,7 @@ btree_load_filter_pred_function_info (THREAD_ENTRY * thread_p, SORT_ARGS * sort_
  *   fk_refcls_pk_btid(in):
  *   fk_name(in):
  *
+ * Note: The stages of bt_load_ctx_* in a row.
  */
 BTID *
 xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP_DOMAIN * key_type, OID * class_oids,
@@ -1315,33 +1347,119 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 		   char *pred_stream, int pred_stream_size, char *func_pred_stream, int func_pred_stream_size,
 		   int func_col_id, int func_attr_index_start, bool eligible_no_redo)
 {
-  LOG_TDES *tdes = NULL;
-  SORT_ARGS sort_args_info, *sort_args;
-  LOAD_ARGS load_args_info, *load_args;
-  BTID_INT btid_int;
-  PRED_EXPR_WITH_CONTEXT *filter_pred = NULL;
-#if defined (SERVER_MODE)
-  FILTER_INDEX_INFO filter_index_info;
-#endif /* SERVER_MODE */
-  FUNCTION_INDEX_INFO func_index_info;
-  DB_TYPE single_node_type = DB_TYPE_NULL;
-  XASL_UNPACK_INFO *func_unpack_info = NULL;
-  bool has_fk;
-  BTID btid_global_stats = BTID_INITIALIZER;
-  OID *notification_class_oid;
-  bool is_sysop_started = false;
-  bool built_nonempty_tree = false;
-  bool is_no_logging_build_registered = false;	/* holds a logpb_no_logging_index_build_begin () slot */
+  BT_LOAD_INDEX_SPEC spec;
+  BT_LOAD_CTX ctx;
+  bool is_parallel, deferred;
+  int error;
 
   /* Check for robustness */
-  if (!btid || !hfids || !class_oids || !attr_ids || !key_type)
+  if (!btid)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
       return NULL;
     }
 
-  sort_args = &sort_args_info;
-  load_args = &load_args_info;
+  spec.btid = *btid;
+  spec.bt_name = bt_name;
+  spec.key_type = key_type;
+  spec.class_oids = class_oids;
+  spec.n_classes = n_classes;
+  spec.n_attrs = n_attrs;
+  spec.attr_ids = attr_ids;
+  spec.attrs_prefix_length = attrs_prefix_length;
+  spec.hfids = hfids;
+  spec.unique_pk = unique_pk;
+  spec.not_null_flag = not_null_flag;
+  if (fk_refcls_oid != NULL)
+    {
+      COPY_OID (&spec.fk_refcls_oid, fk_refcls_oid);
+    }
+  else
+    {
+      OID_SET_NULL (&spec.fk_refcls_oid);
+    }
+  if (fk_refcls_pk_btid != NULL)
+    {
+      BTID_COPY (&spec.fk_refcls_pk_btid, fk_refcls_pk_btid);
+    }
+  else
+    {
+      BTID_SET_NULL (&spec.fk_refcls_pk_btid);
+    }
+  spec.fk_name = fk_name;
+  spec.pred_stream = pred_stream;
+  spec.pred_stream_size = pred_stream_size;
+  spec.expr_stream = func_pred_stream;
+  spec.expr_stream_size = func_pred_stream_size;
+  spec.func_col_id = func_col_id;
+  spec.func_attr_index_start = func_attr_index_start;
+
+  thread_p->push_resource_tracks ();
+
+  error = bt_load_ctx_open (thread_p, &ctx, &spec, eligible_no_redo);
+  if (error == NO_ERROR)
+    {
+      /* Build the leaf pages of the btree as the output of the sort. */
+      error = bt_load_ctx_sort_start (thread_p, &ctx, false, NULL, NULL, &is_parallel, &deferred);
+      assert (error != NO_ERROR || !deferred);
+    }
+  if (error == NO_ERROR)
+    {
+      error = bt_load_ctx_sort_end (thread_p, &ctx);
+    }
+  if (error == NO_ERROR)
+    {
+      error = bt_load_ctx_finish (thread_p, &ctx);
+    }
+  if (error != NO_ERROR)
+    {
+      bt_load_ctx_fail (thread_p, &ctx);
+    }
+
+  thread_p->pop_resource_tracks ();
+
+  *btid = spec.btid;
+  return (error == NO_ERROR) ? btid : NULL;
+}
+
+/*
+ * bt_load_ctx_open () - Set up the build of one index: the sort and load arguments, the filter and function
+ *                       expressions and the page log mode
+ *   return: NO_ERROR or error code
+ *   ctx(out): the context, which must not move until it is finished or failed
+ *   spec(in/out): the arguments of the build. spec->btid.vfid.volid is set by the caller and spec->btid is the result
+ *   eligible_no_redo(in): the no-logging index build (loaddb --no-logging-index) is allowed
+ *
+ * Note: bt_load_ctx_fail () releases what this opened, also after a failure here.
+ */
+static int
+bt_load_ctx_open (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx, BT_LOAD_INDEX_SPEC * spec, bool eligible_no_redo)
+{
+  SORT_ARGS *sort_args = &ctx->sort_args;
+  LOAD_ARGS *load_args = &ctx->load_args;
+  BTID_INT *btid_int = &ctx->btid_int;
+  BTID *btid = &spec->btid;
+  PRED_EXPR_WITH_CONTEXT *filter_pred = NULL;
+  DB_TYPE single_node_type = DB_TYPE_NULL;
+
+  ctx->spec = spec;
+  ctx->session = NULL;
+  ctx->is_opened = false;
+
+  /* Check for robustness */
+  if (!spec->hfids || !spec->class_oids || !spec->attr_ids || !spec->key_type)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
+      return ER_BTREE_LOAD_FAILED;
+    }
+
+  ctx->func_unpack_info = NULL;
+  BTID_SET_NULL (&ctx->btid_global_stats);
+  ctx->tdes = NULL;
+  ctx->has_fk = false;
+  ctx->is_sysop_started = false;
+  ctx->built_nonempty_tree = false;
+  ctx->is_no_logging_build_registered = false;
 
   /* Initialize pointers which might be used in case of error */
   load_args->nleaf.pgptr = NULL;
@@ -1349,6 +1467,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   load_args->ovf.pgptr = NULL;
   load_args->leaf_nleaf_recdes.data = NULL;
   load_args->ovf_recdes.data = NULL;
+  load_args->ovf_dir_entries = NULL;
   load_args->out_recdes = NULL;
   load_args->push_list = NULL;
   load_args->pop_list = NULL;
@@ -1379,7 +1498,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
     {
       if (logpb_no_logging_index_build_begin ())
 	{
-	  is_no_logging_build_registered = true;
+	  ctx->is_no_logging_build_registered = true;
 
 	  {
 	    /* lets a test request an online backup while a registered build has not written its pages */
@@ -1389,7 +1508,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 	}
       else
 	{
-	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_BT_LOAD_NO_LOGGING_DURING_BACKUP, 1, bt_name);
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_BT_LOAD_NO_LOGGING_DURING_BACKUP, 1, spec->bt_name);
 	  er_clear ();
 	  eligible_no_redo = false;
 	}
@@ -1407,15 +1526,15 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       load_args->shard_put = prm_get_bool_value (PRM_ID_INDEX_BUILD_PARALLEL_LEAF);
     }
   /* Do NOT open a build sysop here. For SERVER_MODE, the topop rmutex must not be held across
-   * btree_index_sort()'s parallel in-phase sort: px workers share this transaction's tdes and briefly
+   * btree_index_sort_open()'s parallel in-phase sort: px workers share this transaction's tdes and briefly
    * lock_topop() it themselves whenever they open a system operation (before CBRD-27562 this included
    * disk_reserve_sectors() while creating their per-worker temp files); if the main thread already holds the
    * rmutex from here, every worker blocks on it while the main thread blocks on BTSORT_WAIT_PARALLEL waiting for
    * those same workers -- deadlock.
    * The real build sysop for logged paths is opened deeper -- either by btree_sort()'s
    * single-process branch or by btsort_merge_run_for_parallel_index_leaf_build()'s legacy branch
-   * -- always after the parallel wait has already returned, and is picked up below via
-   * log_check_system_op_is_started() once btree_index_sort() completes. */
+   * -- always after the parallel wait has already returned, and is picked up by bt_load_ctx_sort_end()
+   * via log_check_system_op_is_started() once the sort completes. */
 #else
   load_args->page_log_mode = BT_LOAD_LOG_INLINE;
   load_args->shard_put = false;
@@ -1430,92 +1549,96 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 
 #if !defined (SERVER_MODE)
   log_sysop_start (thread_p);
-  is_sysop_started = true;
+  ctx->is_sysop_started = true;
 #endif /* !SERVER_MODE */
 
-  thread_p->push_resource_tracks ();
-
-  btid_int.sys_btid = btid;
-  btid_int.unique_pk = unique_pk;
+  btid_int->sys_btid = btid;
+  btid_int->unique_pk = spec->unique_pk;
 #if !defined(NDEBUG)
-  if (unique_pk)
+  if (spec->unique_pk)
     {
-      assert (BTREE_IS_UNIQUE (btid_int.unique_pk));
-      assert (BTREE_IS_PRIMARY_KEY (btid_int.unique_pk) || !BTREE_IS_PRIMARY_KEY (btid_int.unique_pk));
+      assert (BTREE_IS_UNIQUE (btid_int->unique_pk));
+      assert (BTREE_IS_PRIMARY_KEY (btid_int->unique_pk) || !BTREE_IS_PRIMARY_KEY (btid_int->unique_pk));
     }
 #endif
-  btid_int.key_type = key_type;
-  VFID_SET_NULL (&btid_int.ovfid);
-  btid_int.rev_level = BTREE_CURRENT_REV_LEVEL;
+  btid_int->key_type = spec->key_type;
+  VFID_SET_NULL (&btid_int->ovfid);
+  btid_int->rev_level = BTREE_CURRENT_REV_LEVEL;
 
-  COPY_OID (&btid_int.topclass_oid, &class_oids[0]);
+  COPY_OID (&btid_int->topclass_oid, &spec->class_oids[0]);
 
   /*
    * for btree_range_search, part_key_desc is re-set at btree_initialize_bts
    */
-  btid_int.part_key_desc = 0;
+  btid_int->part_key_desc = 0;
 
   /* init index key copy_buf info */
-  btid_int.copy_buf = NULL;
-  btid_int.copy_buf_len = 0;
+  btid_int->copy_buf = NULL;
+  btid_int->copy_buf_len = 0;
 
-  btid_int.nonleaf_key_type = btree_generate_prefix_domain (&btid_int);
+  btid_int->nonleaf_key_type = btree_generate_prefix_domain (btid_int);
 
-  BTREE_KEY_INIT (&load_args->cur_key, btid_int.key_type);
-  BTREE_KEY_INIT (&load_args->nleaf_key, btid_int.nonleaf_key_type);
+  BTREE_KEY_INIT (&load_args->cur_key, btid_int->key_type);
+  BTREE_KEY_INIT (&load_args->nleaf_key, btid_int->nonleaf_key_type);
 
   /* Initialize the fields of sorting argument structures */
   sort_args->oldest_visible_mvccid = log_Gl.mvcc_table.get_global_oldest_visible ();
-  sort_args->unique_pk = unique_pk;
-  sort_args->not_null_flag = not_null_flag;
-  sort_args->hfids = hfids;
-  sort_args->class_ids = class_oids;
-  sort_args->attr_ids = attr_ids;
-  sort_args->n_attrs = n_attrs;
-  sort_args->attrs_prefix_length = attrs_prefix_length;
-  sort_args->n_classes = n_classes;
-  sort_args->key_type = key_type;
+  sort_args->unique_pk = spec->unique_pk;
+  sort_args->not_null_flag = spec->not_null_flag;
+  sort_args->hfids = spec->hfids;
+  sort_args->class_ids = spec->class_oids;
+  sort_args->attr_ids = spec->attr_ids;
+  sort_args->n_attrs = spec->n_attrs;
+  sort_args->attrs_prefix_length = spec->attrs_prefix_length;
+  sort_args->n_classes = spec->n_classes;
+  sort_args->key_type = spec->key_type;
   OID_SET_NULL (&sort_args->cur_oid);
   sort_args->n_nulls = 0;
   sort_args->n_oids = 0;
   sort_args->cur_class = 0;
   sort_args->scancache_inited = false;
   sort_args->attrinfo_inited = false;
-  sort_args->btid = &btid_int;
+  sort_args->btid = btid_int;
   sort_args->n_ovf_keys = 0;
   sort_args->sum_ovf_pages = 0;
-  sort_args->fk_refcls_oid = fk_refcls_oid;
-  sort_args->fk_refcls_pk_btid = fk_refcls_pk_btid;
-  sort_args->fk_name = fk_name;
+  sort_args->fk_refcls_oid = &spec->fk_refcls_oid;
+  sort_args->fk_refcls_pk_btid = &spec->fk_refcls_pk_btid;
+  sort_args->fk_name = spec->fk_name;
   sort_args->filter_index_info = NULL;
-  if (pred_stream && pred_stream_size > 0)
+  sort_args->filter = NULL;
+  sort_args->filter_eval_func = NULL;
+  sort_args->func_index_info = NULL;
+
+  /* from here on, bt_load_ctx_fail () releases the build */
+  ctx->is_opened = true;
+
+  if (spec->pred_stream && spec->pred_stream_size > 0)
     {
-      if (stx_map_stream_to_filter_pred (thread_p, &filter_pred, pred_stream, pred_stream_size) != NO_ERROR)
+      if (stx_map_stream_to_filter_pred (thread_p, &filter_pred, spec->pred_stream, spec->pred_stream_size) != NO_ERROR)
 	{
-	  goto error;
+	  return ER_FAILED;
 	}
 #if defined (SERVER_MODE)
-      filter_index_info.pred_stream = pred_stream;
-      filter_index_info.pred_stream_size = pred_stream_size;
-      sort_args->filter_index_info = &filter_index_info;
+      ctx->filter_index_info.pred_stream = spec->pred_stream;
+      ctx->filter_index_info.pred_stream_size = spec->pred_stream_size;
+      sort_args->filter_index_info = &ctx->filter_index_info;
 #endif /* SERVER_MODE */
     }
   sort_args->filter = filter_pred;
   sort_args->filter_eval_func = (filter_pred) ? eval_fnc (thread_p, filter_pred->pred, &single_node_type) : NULL;
-  sort_args->func_index_info = NULL;
-  if (func_pred_stream && func_pred_stream_size > 0)
+  if (spec->expr_stream && spec->expr_stream_size > 0)
     {
-      func_index_info.expr_stream = func_pred_stream;
-      func_index_info.expr_stream_size = func_pred_stream_size;
-      func_index_info.col_id = func_col_id;
-      func_index_info.attr_index_start = func_attr_index_start;
-      func_index_info.expr = NULL;
-      if (stx_map_stream_to_func_pred (thread_p, &func_index_info.expr, func_pred_stream,
-				       func_pred_stream_size, &func_unpack_info))
+      ctx->func_index_info.expr_stream = spec->expr_stream;
+      ctx->func_index_info.expr_stream_size = spec->expr_stream_size;
+      ctx->func_index_info.col_id = spec->func_col_id;
+      ctx->func_index_info.attr_index_start = spec->func_attr_index_start;
+      ctx->func_index_info.expr = NULL;
+      if (stx_map_stream_to_func_pred (thread_p, &ctx->func_index_info.expr, spec->expr_stream,
+				       spec->expr_stream_size, &ctx->func_unpack_info))
 	{
-	  goto error;
+	  return ER_FAILED;
 	}
-      sort_args->func_index_info = &func_index_info;
+      sort_args->func_index_info = &ctx->func_index_info;
     }
 
   /*
@@ -1529,25 +1652,25 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
     }
 
   /* After building index acquire lock on table, the transaction has deadlock priority */
-  tdes = LOG_FIND_CURRENT_TDES (thread_p);
-  if (tdes)
+  ctx->tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (ctx->tdes)
     {
-      tdes->has_deadlock_priority = true;
+      ctx->tdes->has_deadlock_priority = true;
     }
 
   /* Start scancache */
-  has_fk = (fk_refcls_oid != NULL && !OID_ISNULL (fk_refcls_oid));
+  ctx->has_fk = !OID_ISNULL (&spec->fk_refcls_oid);
 
 #if !defined (SERVER_MODE)
-  if (bt_load_heap_scancache_start_for_attrinfo (thread_p, sort_args, NULL, NULL, !has_fk) != NO_ERROR)
+  if (bt_load_heap_scancache_start_for_attrinfo (thread_p, sort_args, NULL, NULL, !ctx->has_fk) != NO_ERROR)
     {
-      goto error;
+      return ER_FAILED;
     }
 
-  if (btree_create_file (thread_p, &class_oids[0], attr_ids[0], btid) != NO_ERROR)
+  if (btree_create_file (thread_p, &spec->class_oids[0], spec->attr_ids[0], btid) != NO_ERROR)
     {
       ASSERT_ERROR ();
-      goto error;
+      return ER_FAILED;
     }
 
   /* if loading is aborted or if transaction is aborted, vacuum must be notified before file is destoyed. */
@@ -1555,8 +1678,8 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 #endif /* !SERVER_MODE */
 
   /** Initialize the fields of loading argument structures **/
-  load_args->btid = &btid_int;
-  load_args->bt_name = bt_name;
+  load_args->btid = btid_int;
+  load_args->bt_name = spec->bt_name;
   VPID_SET_NULL (&load_args->nleaf.vpid);
   load_args->nleaf.pgptr = NULL;
   VPID_SET_NULL (&load_args->leaf.vpid);
@@ -1573,7 +1696,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   if (load_args->leaf_nleaf_recdes.data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, load_args->leaf_nleaf_recdes.area_size);
-      goto error;
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   load_args->ovf_recdes.area_size = DB_PAGESIZE;
   load_args->ovf_recdes.length = 0;
@@ -1582,12 +1705,12 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   if (load_args->ovf_recdes.data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, load_args->ovf_recdes.area_size);
-      goto error;
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   load_args->out_recdes = NULL;
 
   /* CBRD-24094: non-unique indexes build overflow chains in the directory (OID-ordered) format. */
-  load_args->ovf_dir = !BTREE_IS_UNIQUE (unique_pk);
+  load_args->ovf_dir = !BTREE_IS_UNIQUE (spec->unique_pk);
   VPID_SET_NULL (&load_args->ovf_dir_vpid);
   load_args->ovf_dir_entries = NULL;
   load_args->ovf_dir_count = 0;
@@ -1595,7 +1718,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 
   /* Allocate a root page and save the page_id */
   *load_args->btid->sys_btid = *btid;
-  btid_global_stats = *btid;
+  ctx->btid_global_stats = *btid;
 
   if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
     {
@@ -1609,32 +1732,111 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 #if defined (SERVER_MODE)
   load_args->build_mvccid = logtb_get_current_mvccid (thread_p);
 #endif
-  /* Build the leaf pages of the btree as the output of the sort. */
-  if (btree_index_sort (thread_p, sort_args, btree_construct_leafs, load_args) != NO_ERROR)
+
+  return NO_ERROR;
+}
+
+/*
+ * bt_load_ctx_sort_start () - Start the sort that builds the leaf pages: a serial sort completes here, a parallel one
+ *                             leaves its scan workers running
+ *   return: NO_ERROR or error code
+ *   ctx(in/out):
+ *   wait_for_workers(in): defer the sort when fewer workers than its parallel degree are free now
+ *   mtx(in): the mutex the sorts in flight share, NULL for the sort's own
+ *   cond(in): the condition the sorts in flight share, NULL for the sort's own
+ *   is_parallel(out): the scan workers are running, bt_load_ctx_sort_end () completes the sort
+ *   deferred(out): nothing was started for want of workers, the caller starts it again later
+ */
+static int
+bt_load_ctx_sort_start (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx, bool wait_for_workers, pthread_mutex_t * mtx,
+			pthread_cond_t * cond, bool * is_parallel, bool * deferred)
+{
+  int error;
+
+  assert (ctx->is_opened && ctx->session == NULL);
+
+  *is_parallel = false;
+  *deferred = false;
+
+  error = btree_index_sort_open (thread_p, &ctx->sort_args, &ctx->load_args, mtx, cond, &ctx->session);
+  if (error != NO_ERROR)
     {
-      goto error;
+      return error;
     }
+
+  error = btsort_session_scan (thread_p, ctx->session, wait_for_workers, is_parallel, deferred);
+  if (error != NO_ERROR || *deferred)
+    {
+      btsort_session_close (thread_p, ctx->session);
+      ctx->session = NULL;
+    }
+
+  return error;
+}
+
+/*
+ * bt_load_ctx_sort_end () - Complete the sort: the leaf pages are built
+ *   return: NO_ERROR or error code
+ *   ctx(in/out):
+ */
+static int
+bt_load_ctx_sort_end (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx)
+{
+  LOAD_ARGS *load_args = &ctx->load_args;
+  int error;
+
+  assert (ctx->is_opened && ctx->session != NULL);
+
+  error = btsort_session_finish (thread_p, ctx->session);
+  btsort_session_close (thread_p, ctx->session);
+  ctx->session = NULL;
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
 #if defined (SERVER_MODE) && !defined (NDEBUG)
   /* A shard-put build either ran (px_outcome != BT_PX_NOT_ATTEMPTED) or was demoted to the serial put before any
    * content page was written (btree_sort ()'s single-process branch and btsort_px_construct_index_leaf ()'s
    * n_shards < 2 fallback). When it ran, its build sysop was already committed or aborted deep inside the parallel
    * path, so no open sysop should remain at this level. */
   assert (!bt_load_parallel_enabled (load_args) || load_args->px_outcome != BT_PX_NOT_ATTEMPTED);
-  assert (!bt_load_parallel_enabled (load_args) || tdes == NULL || tdes->topops.last < 0);
+  assert (!bt_load_parallel_enabled (load_args) || ctx->tdes == NULL || ctx->tdes->topops.last < 0);
 #endif
 
 #if defined (SERVER_MODE)
   if (!bt_load_parallel_enabled (load_args) || load_args->px_outcome == BT_PX_NOT_ATTEMPTED)
     {
       /* Legacy (fully logged) builds leave a build sysop for this layer to attach. Shard-put builds already
-       * committed their own sysop deep inside btree_index_sort() and leave none open here. */
-      is_sysop_started = log_check_system_op_is_started (thread_p);
+       * committed their own sysop deep inside the sort and leave none open here. */
+      ctx->is_sysop_started = log_check_system_op_is_started (thread_p);
     }
 #endif /* SERVER_MODE */
 
 #if !defined (SERVER_MODE)
-  bt_load_heap_scancache_end_for_attrinfo (thread_p, sort_args, NULL, NULL);
+  bt_load_heap_scancache_end_for_attrinfo (thread_p, &ctx->sort_args, NULL, NULL);
 #endif /* !SERVER_MODE */
+
+  return NO_ERROR;
+}
+
+/*
+ * bt_load_ctx_finish () - Complete the build of one index: the non-leaf levels, the foreign key check, and the
+ *                         build sysop attached to the transaction
+ *   return: NO_ERROR or error code
+ *   ctx(in/out):
+ */
+static int
+bt_load_ctx_finish (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx)
+{
+  SORT_ARGS *sort_args = &ctx->sort_args;
+  LOAD_ARGS *load_args = &ctx->load_args;
+  BTID_INT *btid_int = &ctx->btid_int;
+  BT_LOAD_INDEX_SPEC *spec = ctx->spec;
+  BTID *btid = &spec->btid;
+  OID *notification_class_oid;
+
+  assert (ctx->is_opened && ctx->session == NULL);
 
   if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
     {
@@ -1646,39 +1848,39 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   /* Just to make sure that there were entries to put into the tree */
   if (load_args->px_outcome == BT_PX_TREE_DONE)
     {
-      built_nonempty_tree = true;
-      if (has_fk && btree_load_check_fk (thread_p, load_args, sort_args) != NO_ERROR)
+      ctx->built_nonempty_tree = true;
+      if (ctx->has_fk && btree_load_check_fk (thread_p, load_args, sort_args) != NO_ERROR)
 	{
-	  goto error;
+	  return ER_FAILED;
 	}
       os_free_and_init (load_args->leaf_nleaf_recdes.data);
       os_free_and_init (load_args->ovf_recdes.data);
       free_and_init (load_args->ovf_dir_entries);
       bt_load_clear_keys (load_args);
 #if !defined(NDEBUG)
-      (void) btree_verify_tree (thread_p, &class_oids[0], &btid_int, bt_name);
+      (void) btree_verify_tree (thread_p, &spec->class_oids[0], btid_int, spec->bt_name);
 #endif
     }
   else if (load_args->leaf.pgptr != NULL)
     {
-      built_nonempty_tree = true;
+      ctx->built_nonempty_tree = true;
       /* Save the last leaf record */
 
       if (btree_save_last_leafrec (thread_p, load_args) != NO_ERROR)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
-	  goto error;
+	  return ER_BTREE_LOAD_FAILED;
 	}
 
       /* No need to deal with overflow pages anymore */
       load_args->ovf.pgptr = NULL;
 
       /* Check the correctness of the foreign key, if any. */
-      if (has_fk)
+      if (ctx->has_fk)
 	{
 	  if (btree_load_check_fk (thread_p, load_args, sort_args) != NO_ERROR)
 	    {
-	      goto error;
+	      return ER_FAILED;
 	    }
 	}
 
@@ -1688,7 +1890,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 	  NO_ERROR)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_LOAD_FAILED, 0);
-	  goto error;
+	  return ER_BTREE_LOAD_FAILED;
 	}
 
       /* There is at least one leaf page */
@@ -1702,11 +1904,12 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
 	{
 	  _er_log_debug (ARG_FILE_LINE, "DEBUG_BTREE: load built index btid (%d, (%d, %d)).",
-			 btid_int.sys_btid->root_pageid, btid_int.sys_btid->vfid.volid, btid_int.sys_btid->vfid.fileid);
+			 btid_int->sys_btid->root_pageid, btid_int->sys_btid->vfid.volid,
+			 btid_int->sys_btid->vfid.fileid);
 	}
 
 #if !defined(NDEBUG)
-      (void) btree_verify_tree (thread_p, &class_oids[0], &btid_int, bt_name);
+      (void) btree_verify_tree (thread_p, &spec->class_oids[0], btid_int, spec->bt_name);
 #endif
     }
   else
@@ -1718,11 +1921,12 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
 	{
 	  _er_log_debug (ARG_FILE_LINE, "DEBUG_BTREE: load didn't build any leaves btid (%d, (%d, %d)).",
-			 btid_int.sys_btid->root_pageid, btid_int.sys_btid->vfid.volid, btid_int.sys_btid->vfid.fileid);
+			 btid_int->sys_btid->root_pageid, btid_int->sys_btid->vfid.volid,
+			 btid_int->sys_btid->vfid.fileid);
 	}
       /* redo an empty index, but first destroy the one we created. the safest way is to abort changes so far. */
       log_sysop_abort (thread_p);
-      is_sysop_started = false;
+      ctx->is_sysop_started = false;
 
       os_free_and_init (load_args->leaf_nleaf_recdes.data);
       os_free_and_init (load_args->ovf_recdes.data);
@@ -1730,25 +1934,25 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       bt_load_clear_keys (load_args);
 
       BTID_SET_NULL (btid);
-      if (xbtree_add_index (thread_p, btid, key_type, &class_oids[0], attr_ids[0], unique_pk, sort_args->n_oids,
-			    sort_args->n_nulls, load_args->n_keys) == NULL)
+      if (xbtree_add_index (thread_p, btid, spec->key_type, &spec->class_oids[0], spec->attr_ids[0], spec->unique_pk,
+			    sort_args->n_oids, sort_args->n_nulls, load_args->n_keys) == NULL)
 	{
-	  goto error;
+	  return ER_FAILED;
 	}
     }
 
   if (!VFID_ISNULL (&load_args->btid->ovfid))
     {
       /* notification */
-      if (!OID_ISNULL (&class_oids[0]))
+      if (!OID_ISNULL (&spec->class_oids[0]))
 	{
-	  notification_class_oid = &class_oids[0];
+	  notification_class_oid = &spec->class_oids[0];
 	}
       else
 	{
-	  notification_class_oid = &btid_int.topclass_oid;
+	  notification_class_oid = &btid_int->topclass_oid;
 	}
-      BTREE_SET_CREATED_OVERFLOW_KEY_NOTIFICATION (thread_p, NULL, NULL, notification_class_oid, btid, bt_name);
+      BTREE_SET_CREATED_OVERFLOW_KEY_NOTIFICATION (thread_p, NULL, NULL, notification_class_oid, btid, spec->bt_name);
     }
 
   if (bt_load_is_no_logging (load_args))
@@ -1773,55 +1977,81 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
        */
       if (pgbuf_flush_all (thread_p, NULL_VOLID) != NO_ERROR)
 	{
-	  goto error;
+	  return ER_FAILED;
 	}
       if (fileio_synchronize_all (thread_p) != NO_ERROR)
 	{
-	  goto error;
+	  return ER_FAILED;
 	}
     }
   /* built_nonempty_tree is redundant here -- the empty-index path asserts the serial put above, because both
    * demotion points clear the no-redo mode before it can be reached -- but it is kept so that a build with no
    * leaves at all can never leave a barrier behind for recovery to trip over. */
-  if (bt_load_is_no_logging (load_args) && built_nonempty_tree)
+  if (bt_load_is_no_logging (load_args) && ctx->built_nonempty_tree)
     {
       LOG_DATA_ADDR addr = { NULL, NULL, 0 };
 
       log_append_postpone (thread_p, RVBT_NO_LOGGING_INDEX_DURABLE, &addr, 0, NULL);
     }
-  if (is_no_logging_build_registered)
+  if (ctx->is_no_logging_build_registered)
     {
       /* the pages written without logging are on disk and the barrier above covers them: a backup may copy them */
       logpb_no_logging_index_build_end ();
-      is_no_logging_build_registered = false;
+      ctx->is_no_logging_build_registered = false;
     }
 
-  bt_load_clear_pred_and_unpack (thread_p, sort_args, func_unpack_info);
+  bt_load_clear_pred_and_unpack (thread_p, sort_args, ctx->func_unpack_info);
+  ctx->func_unpack_info = NULL;
 
-  thread_p->pop_resource_tracks ();
-
-  if (is_sysop_started)
+  if (ctx->is_sysop_started)
     {
       /* todo: we have the option to commit & undo here. on undo, we can destroy the file directly. */
       log_sysop_attach_to_outer (thread_p);
     }
-  if (unique_pk && (is_sysop_started || load_args->px_outcome == BT_PX_TREE_DONE))
+  if (spec->unique_pk && (ctx->is_sysop_started || load_args->px_outcome == BT_PX_TREE_DONE))
     {
       /* drop statistics if aborted */
       log_append_undo_data2 (thread_p, RVBT_REMOVE_UNIQUE_STATS, NULL, NULL, NULL_OFFSET, sizeof (BTID), btid);
     }
+  ctx->is_sysop_started = false;
 
   logpb_force_flush_pages (thread_p);
 
   if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
     {
       _er_log_debug (ARG_FILE_LINE, "BTREE_DEBUG: load finished successful index btid(%d, (%d, %d)).",
-		     btid_int.sys_btid->root_pageid, btid_int.sys_btid->vfid.volid, btid_int.sys_btid->vfid.fileid);
+		     btid_int->sys_btid->root_pageid, btid_int->sys_btid->vfid.volid, btid_int->sys_btid->vfid.fileid);
     }
 
-  return btid;
+  /* the index belongs to the transaction now: its rollback drops the index */
+  ctx->is_opened = false;
 
-error:
+  return NO_ERROR;
+}
+
+/*
+ * bt_load_ctx_fail () - Release the build of one index after a failure at any stage. spec->btid becomes NULL
+ *   ctx(in/out): an opened context, or one whose open failed
+ *
+ * Note: A sort still in flight is closed first, as its scan workers read what is released after it.
+ */
+static void
+bt_load_ctx_fail (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx)
+{
+  SORT_ARGS *sort_args = &ctx->sort_args;
+  LOAD_ARGS *load_args = &ctx->load_args;
+  BTID_INT *btid_int = &ctx->btid_int;
+  BTID *btid;
+
+  if (!ctx->is_opened)
+    {
+      return;
+    }
+  ctx->is_opened = false;
+  btid = &ctx->spec->btid;
+
+  btsort_session_close (thread_p, ctx->session);
+  ctx->session = NULL;
 
   if (er_errid () == NO_ERROR)
     {
@@ -1832,12 +2062,12 @@ error:
   if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
     {
       _er_log_debug (ARG_FILE_LINE, "BTREE_DEBUG: load aborted index btid(%d, (%d, %d)).",
-		     btid_int.sys_btid->root_pageid, btid_int.sys_btid->vfid.volid, btid_int.sys_btid->vfid.fileid);
+		     btid_int->sys_btid->root_pageid, btid_int->sys_btid->vfid.volid, btid_int->sys_btid->vfid.fileid);
     }
 
-  if (!BTID_IS_NULL (&btid_global_stats))
+  if (!BTID_IS_NULL (&ctx->btid_global_stats))
     {
-      logtb_delete_global_unique_stats (thread_p, &btid_global_stats);
+      logtb_delete_global_unique_stats (thread_p, &ctx->btid_global_stats);
     }
 
   bt_load_heap_scancache_end_for_attrinfo (thread_p, sort_args, NULL, NULL);
@@ -1870,21 +2100,20 @@ error:
       load_args->pop_list = NULL;
     }
 
-  bt_load_clear_pred_and_unpack (thread_p, sort_args, func_unpack_info);
+  bt_load_clear_pred_and_unpack (thread_p, sort_args, ctx->func_unpack_info);
+  ctx->func_unpack_info = NULL;
 
-  thread_p->pop_resource_tracks ();
-
-  if (is_sysop_started)
+  if (ctx->is_sysop_started)
     {
       log_sysop_abort (thread_p);
+      ctx->is_sysop_started = false;
     }
 
-  if (is_no_logging_build_registered)
+  if (ctx->is_no_logging_build_registered)
     {
       logpb_no_logging_index_build_end ();
+      ctx->is_no_logging_build_registered = false;
     }
-
-  return NULL;
 }
 
 /*
@@ -5281,7 +5510,7 @@ bt_load_notify_to_vacuum (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, S_PARA
  *            the Btree.
  *
  * Note: This function creates the btree leaf nodes. It is passed
- * by the "btree_index_sort" function to the "btree_sort" function
+ * by the "btree_index_sort_open" function to the "btsort_session_open" function
  * to use the sort items to build the records and pages of the btree.
  */
 static int
@@ -5960,13 +6189,14 @@ end:
 
 
 /*
- * btree_index_sort () - Sort for the index file creation
- *   return: int
+ * btree_index_sort_open () - Open the sort for the index file creation
+ *   return: NO_ERROR or error code
  *   sort_args(in): sort arguments; specifies the sort-attribute as well as
  *	            the structure of the input objects
- *   out_func(in): output function to utilize the sorted items as they are
- *                 produced
- *   out_args(in): arguments to the out_func.
+ *   load_args(in): the arguments of btree_construct_leafs (), which utilizes the sorted items as they are produced
+ *   mtx(in): see btsort_session_open ()
+ *   cond(in): see btsort_session_open ()
+ *   session_out(out): the sort, see btsort_session_scan ()
  *
  * Note: This function supports the initial loading phase of B+tree
  * indices by providing an ordered list of (index-attribute
@@ -5974,12 +6204,14 @@ end:
  * facility provided in the "sr" module.
  */
 static int
-btree_index_sort (THREAD_ENTRY * thread_p, SORT_ARGS * sort_args, BTSORT_PUT_FUNC * out_func, void *out_args)
+btree_index_sort_open (THREAD_ENTRY * thread_p, SORT_ARGS * sort_args, LOAD_ARGS * load_args, pthread_mutex_t * mtx,
+		       pthread_cond_t * cond, BTSORT_SESSION ** session_out)
 {
   int i;
   bool includes_tde_class = false;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
 
+  *session_out = NULL;
   for (i = 0; i < sort_args->n_classes; i++)
     {
       if (heap_get_class_tde_algorithm (thread_p, &sort_args->class_ids[i], &tde_algo) != NO_ERROR)
@@ -5993,7 +6225,8 @@ btree_index_sort (THREAD_ENTRY * thread_p, SORT_ARGS * sort_args, BTSORT_PUT_FUN
 	}
     }
 
-  return btree_sort (thread_p, &btree_sort_get_next, sort_args, out_func, out_args, includes_tde_class);
+  return btsort_session_open (thread_p, &btree_sort_get_next, sort_args, btree_construct_leafs, load_args,
+			      includes_tde_class, mtx, cond, session_out);
 }
 
 static SCAN_CODE
@@ -6435,8 +6668,8 @@ nofit:
  *   arg(in): sort arguments; provides information about how to produce
  *            the next sort item.
  *
- * Note: This function is passed by the "btree_index_sort" function to
- * the "btree_sort" function to obtain the value of the attribute
+ * Note: This function is passed by the "btree_index_sort_open" function to
+ * the "btsort_session_open" function to obtain the value of the attribute
  * (on which the B+tree index for the class is to be created)
  * of each object successively.
  */

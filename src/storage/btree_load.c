@@ -1411,7 +1411,11 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
     {
       error = bt_load_ctx_finish (thread_p, &ctx);
     }
-  if (error != NO_ERROR)
+  if (error == NO_ERROR)
+    {
+      logpb_force_flush_pages (thread_p);
+    }
+  else
     {
       bt_load_ctx_fail (thread_p, &ctx);
     }
@@ -1825,6 +1829,8 @@ bt_load_ctx_sort_end (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx)
  *                         build sysop attached to the transaction
  *   return: NO_ERROR or error code
  *   ctx(in/out):
+ *
+ * Note: The caller flushes the log the build appended (logpb_force_flush_pages ()).
  */
 static int
 bt_load_ctx_finish (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx)
@@ -2015,8 +2021,6 @@ bt_load_ctx_finish (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx)
     }
   ctx->is_sysop_started = false;
 
-  logpb_force_flush_pages (thread_p);
-
   if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
     {
       _er_log_debug (ARG_FILE_LINE, "BTREE_DEBUG: load finished successful index btid(%d, (%d, %d)).",
@@ -2127,7 +2131,8 @@ bt_load_ctx_fail (THREAD_ENTRY * thread_p, BT_LOAD_CTX * ctx)
  * Note: Up to concurrent sorts are in flight. This thread completes the index whose scan finishes first while the
  *       scan workers of the others keep running, then starts the next index. Each index takes the parallel degree
  *       and the sort buffer of a CREATE INDEX. Without a concurrent count, and in standalone mode, the indexes are
- *       built one after another. Every spec->btid is NULL after a failure.
+ *       built one after another. The log a completed index appended is flushed after the next sort is started, so
+ *       that its scan overlaps the flush. Every spec->btid is NULL after a failure.
  */
 int
 xbtree_load_indexes (THREAD_ENTRY * thread_p, BT_LOAD_INDEX_SPEC * specs, int n_specs, int concurrent,
@@ -2142,6 +2147,7 @@ xbtree_load_indexes (THREAD_ENTRY * thread_p, BT_LOAD_INDEX_SPEC * specs, int n_
   pthread_cond_t shared_cond;
 #endif
   int n_open, started = 0, finished = 0;
+  bool is_flush_pending = false;
   int error = NO_ERROR;
   int i;
 
@@ -2219,6 +2225,13 @@ xbtree_load_indexes (THREAD_ENTRY * thread_p, BT_LOAD_INDEX_SPEC * specs, int n_
 	    }
 	  started++;
 
+	  if (is_flush_pending)
+	    {
+	      /* the log of the indexes completed so far: the scan just started overlaps the flush */
+	      logpb_force_flush_pages (thread_p);
+	      is_flush_pending = false;
+	    }
+
 	  if (!is_parallel)
 	    {
 	      /* a serial sort completed holding the build sysop of its index: complete the index now, so that the
@@ -2233,7 +2246,15 @@ xbtree_load_indexes (THREAD_ENTRY * thread_p, BT_LOAD_INDEX_SPEC * specs, int n_
 		{
 		  goto end;
 		}
+	      is_flush_pending = true;
 	    }
+	}
+
+      if (is_flush_pending)
+	{
+	  /* no further sort was started */
+	  logpb_force_flush_pages (thread_p);
+	  is_flush_pending = false;
 	}
       if (finished == n_specs)
 	{
@@ -2287,11 +2308,17 @@ xbtree_load_indexes (THREAD_ENTRY * thread_p, BT_LOAD_INDEX_SPEC * specs, int n_
 	{
 	  goto end;
 	}
+      is_flush_pending = true;
 #else /* SERVER_MODE */
       assert (false);
       error = ER_FAILED;
       goto end;
 #endif /* !SERVER_MODE */
+    }
+
+  if (is_flush_pending)
+    {
+      logpb_force_flush_pages (thread_p);
     }
 
 end:

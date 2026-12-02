@@ -1721,10 +1721,10 @@ do_alter_clause_add_index (PARSER_CONTEXT * const parser, PT_NODE * const alter)
  *   first_alter(in): the first PT_ADD_INDEX_CLAUSE clause of the run
  *   last_alter(in): the last one; the clauses in between are PT_ADD_INDEX_CLAUSE too
  *   n_indexes(in): the indexes of the run
- *   concurrent(in): the indexes built at once (WITH CONCURRENT n)
+ *   concurrent(in): the indexes built at once (WITH CONCURRENT n), 1 without WITH CONCURRENT
  *
  * Note: The indexes go to sm_add_constraints () together: one template, one flush and one load request, so that
- *       the server builds up to concurrent of them at once.
+ *       the server builds up to concurrent of them at once, and starts the next index while it completes one.
  */
 static int
 do_alter_clauses_add_indexes (PARSER_CONTEXT * const parser, PT_NODE * const first_alter,
@@ -2114,8 +2114,8 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  break;
 	case PT_ADD_INDEX_CLAUSE:
 	  {
-	    /* WITH CONCURRENT n: the offline ADD INDEX clauses that follow one another build their indexes together
-	     * through sm_add_constraints () */
+	    /* the offline ADD INDEX clauses that follow one another build their indexes together through
+	     * sm_add_constraints (): n at once with WITH CONCURRENT n, one after another without it */
 	    PT_NODE *last_clause = crt_clause, *clause, *create_index;
 	    int n_indexes = 0, concurrent = 0;
 	    bool offline = true;
@@ -2135,7 +2135,7 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 		  }
 		last_clause = clause;
 	      }
-	    if (!offline || concurrent <= 0)
+	    if (!offline || (concurrent <= 0 && n_indexes < 2))
 	      {
 		error_code = do_alter_clause_add_index (parser, crt_clause);
 		break;
@@ -2162,7 +2162,8 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	      }
 	    if (error_code == NO_ERROR)
 	      {
-		error_code = do_alter_clauses_add_indexes (parser, crt_clause, last_clause, n_indexes, concurrent);
+		error_code =
+		  do_alter_clauses_add_indexes (parser, crt_clause, last_clause, n_indexes, MAX (concurrent, 1));
 	      }
 	    /* the loop continues after the run */
 	    crt_clause = last_clause;
